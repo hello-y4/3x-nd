@@ -1265,7 +1265,7 @@ XHTTP_PATH=""
 SPIDER_X="$(rand_alnum 8)"
 # VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
 _enc=""
-[[ "${VLESS_ENC_MODE:-on}" == on ]] && _enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5)"
+[[ "${VLESS_ENC_MODE:-on}" == on ]] && _enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5 || true)"
 VLESS_DECRYPTION="$(sed -n 's/.*"decryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
 VLESS_ENCRYPTION="$(sed -n 's/.*"encryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
 if [[ -z "$VLESS_DECRYPTION" || -z "$VLESS_ENCRYPTION" ]]; then
