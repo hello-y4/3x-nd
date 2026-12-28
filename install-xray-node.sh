@@ -46,7 +46,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.4.5"
+SCRIPT_VERSION="0.5.0"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -167,6 +167,7 @@ build_xray_config() {
     --arg priv "$REALITY_PRIVATE_KEY" --arg sid "$REALITY_SHORT_ID" \
     --arg path "/$XHTTP_PATH" --arg host "$NODE_HOST" \
     --arg auth "$HY2_AUTH" --arg obfs "$HY2_OBFS_PASSWORD" \
+    --arg decryption "${VLESS_DECRYPTION:-none}" \
     --arg cert "$CERT_DIR/fullchain.pem" --arg key "$CERT_DIR/key.pem" \
     --argjson xhttpPort "${XHTTP_PORT:-443}" --argjson hy2Port "${HY2_PORT:-443}" \
     --argjson needXhttp "${NEED_XHTTP:-1}" --argjson needHy2 "${NEED_HY2:-1}" \
@@ -178,9 +179,9 @@ build_xray_config() {
     log: {loglevel: "warning"},
     inbounds: (
       (if $needXhttp == 1 then [{
-        tag: "xhttp-in", listen: "0.0.0.0", port: $xhttpPort, protocol: "vless",
+        tag: "xhttp-in", listen: "::", port: $xhttpPort, protocol: "vless",
         settings: {clients: [{id: $uuid, flow: "", email: "user1"}],
-                   decryption: "none", fallbacks: []},
+                   decryption: $decryption, fallbacks: []},
         streamSettings: {
           network: "xhttp", security: "reality",
           realitySettings: {show: false, xver: 0, target: $target,
@@ -193,7 +194,7 @@ build_xray_config() {
                    metadataOnly: false, routeOnly: false}
       }] else [] end)
       + (if $needHy2 == 1 then [{
-        tag: "hy2-in", listen: "0.0.0.0", port: $hy2Port, protocol: "hysteria",
+        tag: "hy2-in", listen: "::", port: $hy2Port, protocol: "hysteria",
         settings: {version: 2, clients: [{auth: $auth, email: "user1"}]},
         streamSettings: {
           network: "hysteria", security: "tls",
@@ -225,9 +226,9 @@ build_xray_config() {
 }
 
 build_vless_link() {
-  printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&path=%%2F%s&mode=auto#xhttp-reality' \
-    "$CLIENT_UUID" "$NODE_HOST" "${XHTTP_PORT:-443}" "$REALITY_SNI" \
-    "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "$XHTTP_PATH"
+  printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=xhttp&path=%%2F%s&mode=auto#xhttp-reality' \
+    "$CLIENT_UUID" "$NODE_HOST" "${XHTTP_PORT:-443}" "${VLESS_ENCRYPTION:-none}" "$REALITY_SNI" \
+    "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "${SPIDER_X:-}" "$XHTTP_PATH"
 }
 build_hy2_link() {
   local mport=""
@@ -247,6 +248,7 @@ build_clash_yaml() {
     server: $NODE_HOST
     port: ${XHTTP_PORT:-443}
     uuid: $CLIENT_UUID
+    encryption: ${VLESS_ENCRYPTION:-none}
     network: xhttp
     tls: true
     udp: true
@@ -270,6 +272,8 @@ EOF
     obfs: salamander
     obfs-password: $HY2_OBFS_PASSWORD
     sni: $NODE_HOST
+    up: "20 Mbps"
+    down: "40 Mbps"
     alpn:
       - h3
     skip-cert-verify: $([[ "${HY2_INSECURE:-0}" == 1 ]] && echo true || echo false)
@@ -556,6 +560,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   NODE_HOST="node.example.com" XHTTP_PORT=443 HY2_PORT=8443 NEED_XHTTP=1 NEED_HY2=1
   REALITY_DEST="aws.amazon.com:443" REALITY_SNI="aws.amazon.com"
   REALITY_PRIVATE_KEY="priv" REALITY_PUBLIC_KEY="pub" REALITY_SHORT_ID="abcd1234"
+  SPIDER_X="spidertest" VLESS_DECRYPTION="none" VLESS_ENCRYPTION="none"
   XHTTP_PATH="testpath" HY2_AUTH="testauth" HY2_OBFS_PASSWORD="testobfs"
   ROUTING_MODE="full" EXIT_TAG="direct"
   build_xray_config "" | jq -e '
@@ -1129,6 +1134,14 @@ REALITY_PUBLIC_KEY="$(awk -F': ' '/PublicKey|Public key|Password/{print $2}' <<<
   || die "REALITY 密钥生成失败: $_keys"
 REALITY_SHORT_ID="$(rand_hex 4)"
 XHTTP_PATH="$(rand_alnum 12)"
+SPIDER_X="$(rand_alnum 16)"
+# VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
+_enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5)"
+VLESS_DECRYPTION="$(sed -n 's/.*"decryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
+VLESS_ENCRYPTION="$(sed -n 's/.*"encryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
+if [[ -z "$VLESS_DECRYPTION" || -z "$VLESS_ENCRYPTION" ]]; then
+  VLESS_DECRYPTION="none"; VLESS_ENCRYPTION="none"
+fi
 HY2_AUTH="$(rand_alnum 24)"
 HY2_OBFS_PASSWORD="$(rand_alnum 24)"
 
