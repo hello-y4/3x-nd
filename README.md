@@ -11,7 +11,7 @@
 ## 使用
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/install-xray-node.sh -o /tmp/install-xray-node.sh && sudo bash /tmp/install-xray-node.sh
+curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/x-nd.sh -o /tmp/x-nd.sh && sudo bash /tmp/x-nd.sh
 ```
 
 交互输入，每项回车用默认值。重跑默认全新安装，凭据重新生成，旧链接作废。
@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/install-xray-nod
 ## 卸载
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hello-y4/3x-nd/main/uninstall.sh -o /tmp/uninstall.sh && sudo bash /tmp/uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/uninstall.sh -o /tmp/uninstall.sh && sudo bash /tmp/uninstall.sh
 ```
 
 列清单确认后删除服务和配置，保留 acme.sh 证书和备份目录。
