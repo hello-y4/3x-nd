@@ -897,6 +897,7 @@ fi
 prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
 prompt_yn BBR_MODE "BBR 拥塞控制" "开启" "关闭" "on" "off" "y"
+prompt_yn VLESS_ENC_MODE "VLESS 加密" "开启" "关闭" "on" "off" "y"
 prompt_yn SUB_MODE "订阅短链" "开启（自定义端口+路径）" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
   if [[ -z "${SUB_PORT:-}" ]]; then
@@ -1259,7 +1260,8 @@ REALITY_SHORT_ID="$(rand_hex 4)"
 XHTTP_PATH="$(rand_alnum 12)"
 SPIDER_X="$(rand_alnum 16)"
 # VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
-_enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5)"
+_enc=""
+[[ "${VLESS_ENC_MODE:-on}" == on ]] && _enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5)"
 VLESS_DECRYPTION="$(sed -n 's/.*"decryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
 VLESS_ENCRYPTION="$(sed -n 's/.*"encryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
 if [[ -z "$VLESS_DECRYPTION" || -z "$VLESS_ENCRYPTION" ]]; then
