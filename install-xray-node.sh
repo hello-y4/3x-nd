@@ -844,7 +844,16 @@ prompt_port() { # $1=变量名 $2=提示 $3=默认值（默认 443） $4=协议 
   done
 }
 [[ "$NEED_XHTTP" == 1 ]] && prompt_port XHTTP_PORT "XHTTP 端口（TCP）" 443 tcp
-XHTTP_SPLIT="off"
+if [[ "$NEED_XHTTP" == 1 ]]; then
+  prompt_yn XHTTP_SPLIT "XHTTP 上下行分离（上行 IPv4 / 下行 IPv6，同机）" "开启" "关闭" "on" "off" "n"
+  if [[ "$XHTTP_SPLIT" == on && -z "${XHTTP_DOWNLOAD_HOST:-}" ]]; then
+    _v6="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/{print $2}' | cut -d/ -f1 | grep -v '^fe80' | head -1)"
+    prompt XHTTP_DOWNLOAD_HOST "下行入口（本机 IPv6 地址或 AAAA 域名）" "${_v6:-}"
+    XHTTP_DOWNLOAD_HOST="${XHTTP_DOWNLOAD_HOST#[}"; XHTTP_DOWNLOAD_HOST="${XHTTP_DOWNLOAD_HOST%]}"
+  fi
+else
+  XHTTP_SPLIT="off"
+fi
 if [[ "$NEED_HY2" == 1 && "$NEED_XHTTP" == 1 ]]; then
   prompt_port HY2_PORT "Hy2 端口（UDP，回车与 XHTTP 同端口，填别的就是双端口）" "$XHTTP_PORT" udp
 elif [[ "$NEED_HY2" == 1 ]]; then
