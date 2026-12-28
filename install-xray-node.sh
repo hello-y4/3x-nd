@@ -50,7 +50,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.7.1"
+SCRIPT_VERSION="0.8.0"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -689,6 +689,70 @@ prompt_yn() { # $1=变量名 $2=标题 $3=y说明 $4=n说明 $5=y时值 $6=n时�
   fi
   if [[ "$def" == y ]]; then printf -v "$var" '%s' "$yval"; else printf -v "$var" '%s' "$nval"; fi
 }
+
+# ---------- 首菜单 ----------
+do_system_update() {
+  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  log "系统更新（apt update && apt upgrade -y）"
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq \
+    || warn "系统更新未完全成功"
+  log "系统更新完成"
+}
+do_bbr() {
+  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+SYSCTL_EOF
+  sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || true
+  log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+}
+do_uninstall() {
+  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  echo "将删除：服务 xray-node / xray-node-sub / xray-node-hop、/usr/local/xray-node、/etc/xray-node、汇总与 Clash 配置、BBR 配置、跳跃规则"
+  echo "保留：acme.sh 证书、/root/xray-node-backup-* 备份"
+  local ans=""
+  read -r -p "输入 yes 确认删除: " ans || true
+  [[ "$ans" == yes ]] || { echo "已取消"; return; }
+  local svc ipt
+  for svc in xray-node xray-node-sub xray-node-hop; do
+    systemctl disable --now "$svc" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$svc.service"
+  done
+  systemctl daemon-reload
+  for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null || continue
+    "$ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
+    "$ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
+    "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+  done
+  rm -f /etc/sysctl.d/99-xray-node-bbr.conf
+  rm -rf /usr/local/xray-node /etc/xray-node
+  rm -f /root/xray-node-summary.txt /root/xray-node-clash.yaml
+  log "卸载完成（acme.sh 证书和备份保留）"
+}
+if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
+  while true; do
+    ui_title "3x-nd 主菜单（v$SCRIPT_VERSION）"
+    ui_opt 1 "系统更新" "apt update && apt upgrade -y"
+    ui_opt 2 "BBR" "开启 BBR 拥塞控制"
+    ui_opt 3 "安装节点" "XHTTP+REALITY / Hysteria2（无面板）" "默认" "$C_GREEN"
+    ui_opt 4 "卸载节点" "删除服务与配置，保留证书和备份"
+    ui_opt 0 "退出" ""
+    ui_line
+    ui_ask "输入 1/2/3/4/0"
+    printf ' %s[3]%s: ' "$C_GREEN" "$C_RESET"
+    read -r _menu_ans || true
+    case "${_menu_ans:-3}" in
+      1) do_system_update ;;
+      2) do_bbr ;;
+      3) break ;;
+      4) do_uninstall ;;
+      0) exit 0 ;;
+      *) printf '  %s只能选 1/2/3/4/0，重新输入%s\n' "$C_RED" "$C_RESET" ;;
+    esac
+  done
+fi
 
 ui_title "Xray 节点搭建（无面板，XHTTP + Hy2）"
 prompt DOMAIN "根域名（如 example.com，回车用公网 IP）" ""
