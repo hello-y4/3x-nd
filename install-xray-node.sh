@@ -46,7 +46,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.5.0"
+SCRIPT_VERSION="0.5.1"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -272,8 +272,6 @@ EOF
     obfs: salamander
     obfs-password: $HY2_OBFS_PASSWORD
     sni: $NODE_HOST
-    up: "20 Mbps"
-    down: "40 Mbps"
     alpn:
       - h3
     skip-cert-verify: $([[ "${HY2_INSECURE:-0}" == 1 ]] && echo true || echo false)
