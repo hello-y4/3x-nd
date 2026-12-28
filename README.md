@@ -11,7 +11,7 @@
 ## 使用
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hello-y4/3x-nd/main/install-xray-node.sh -o /tmp/install-xray-node.sh && sudo bash /tmp/install-xray-node.sh
+curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/install-xray-node.sh -o /tmp/install-xray-node.sh && sudo bash /tmp/install-xray-node.sh
 ```
 
 交互输入，每项回车用默认值。重跑默认全新安装，凭据重新生成，旧链接作废。
