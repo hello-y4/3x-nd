@@ -26,6 +26,8 @@
 #   NODE_MODE     both | xhttp | hy2，默认 both（菜单可选单节点）
 #   XHTTP_PORT    XHTTP 端口（TCP），默认 443
 #   HY2_PORT      Hy2 端口（UDP），默认与 XHTTP 同端口；填别的就是双端口
+#   XHTTP_SPLIT   XHTTP 上下行分离 on | off，默认 off（上行 IPv4 入口，下行 IPv6 入口，同机同入站）
+#   XHTTP_DOWNLOAD_HOST 下行入口地址（本机 IPv6 地址或 AAAA 域名，回车自动检测本机 IPv6）
 #   HY2_HOPPING   Hy2 端口跳跃 on | off，默认 off
 #   HY2_HOP_RANGE 跳跃端口段，默认 20000-30000（不能包含 HY2_PORT）
 #   REALITY_SNI   只填 SNI 域名，目标自动识别为 域名:443（填 域名:端口 可改目标端口）
@@ -46,7 +48,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.5.1"
+SCRIPT_VERSION="0.6.0"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -226,9 +228,18 @@ build_xray_config() {
 }
 
 build_vless_link() {
-  printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=xhttp&path=%%2F%s&mode=auto#xhttp-reality' \
+  local extra=""
+  if [[ "${XHTTP_SPLIT:-off}" == on && -n "${XHTTP_DOWNLOAD_HOST:-}" ]]; then
+    extra="&extra=$(jq -cn --arg a "$XHTTP_DOWNLOAD_HOST" --argjson port "${XHTTP_PORT:-443}" \
+      --arg sni "$REALITY_SNI" --arg pbk "$REALITY_PUBLIC_KEY" --arg sid "$REALITY_SHORT_ID" \
+      --arg spx "/${SPIDER_X:-}" --arg path "/$XHTTP_PATH" \
+      '{downloadSettings:{address:$a,port:$port,network:"xhttp",security:"reality",
+        realitySettings:{serverName:$sni,fingerprint:"chrome",publicKey:$pbk,shortId:$sid,spiderX:$spx},
+        xhttpSettings:{path:$path,host:"",mode:"auto"}}}' | jq -Rr @uri)"
+  fi
+  printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=xhttp&path=%%2F%s&mode=auto%s#xhttp-reality' \
     "$CLIENT_UUID" "$NODE_HOST" "${XHTTP_PORT:-443}" "${VLESS_ENCRYPTION:-none}" "$REALITY_SNI" \
-    "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "${SPIDER_X:-}" "$XHTTP_PATH"
+    "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "${SPIDER_X:-}" "$XHTTP_PATH" "$extra"
 }
 build_hy2_link() {
   local mport=""
@@ -261,6 +272,22 @@ build_clash_yaml() {
       path: /$XHTTP_PATH
       mode: auto
 EOF
+    if [[ "${XHTTP_SPLIT:-off}" == on && -n "${XHTTP_DOWNLOAD_HOST:-}" ]]; then
+    cat <<EOF
+      download-settings:
+        server: "$XHTTP_DOWNLOAD_HOST"
+        port: ${XHTTP_PORT:-443}
+        tls: true
+        servername: $REALITY_SNI
+        client-fingerprint: chrome
+        reality-opts:
+          public-key: $REALITY_PUBLIC_KEY
+          short-id: "$REALITY_SHORT_ID"
+        xhttp-opts:
+          path: /$XHTTP_PATH
+          mode: auto
+EOF
+    fi
   fi
   if [[ "${NEED_HY2:-1}" == 1 ]]; then
   cat <<EOF
@@ -559,6 +586,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   REALITY_DEST="aws.amazon.com:443" REALITY_SNI="aws.amazon.com"
   REALITY_PRIVATE_KEY="priv" REALITY_PUBLIC_KEY="pub" REALITY_SHORT_ID="abcd1234"
   SPIDER_X="spidertest" VLESS_DECRYPTION="none" VLESS_ENCRYPTION="none"
+  XHTTP_SPLIT="on" XHTTP_DOWNLOAD_HOST="2001:db8::1"
   XHTTP_PATH="testpath" HY2_AUTH="testauth" HY2_OBFS_PASSWORD="testobfs"
   ROUTING_MODE="full" EXIT_TAG="direct"
   build_xray_config "" | jq -e '
@@ -750,6 +778,16 @@ prompt_port() { # $1=变量名 $2=提示 $3=默认值（默认 443） $4=协议 
   done
 }
 [[ "$NEED_XHTTP" == 1 ]] && prompt_port XHTTP_PORT "XHTTP 端口（TCP）" 443 tcp
+if [[ "$NEED_XHTTP" == 1 ]]; then
+  prompt_yn XHTTP_SPLIT "XHTTP 上下行分离（上行 IPv4 / 下行 IPv6，同机）" "开启" "关闭" "on" "off" "n"
+  if [[ "$XHTTP_SPLIT" == on && -z "${XHTTP_DOWNLOAD_HOST:-}" ]]; then
+    _v6="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/{print $2}' | cut -d/ -f1 | grep -v '^fe80' | head -1)"
+    prompt XHTTP_DOWNLOAD_HOST "下行入口（本机 IPv6 地址或 AAAA 域名）" "${_v6:-}"
+    XHTTP_DOWNLOAD_HOST="${XHTTP_DOWNLOAD_HOST#[}"; XHTTP_DOWNLOAD_HOST="${XHTTP_DOWNLOAD_HOST%]}"
+  fi
+else
+  XHTTP_SPLIT="off"
+fi
 if [[ "$NEED_HY2" == 1 && "$NEED_XHTTP" == 1 ]]; then
   prompt_port HY2_PORT "Hy2 端口（UDP，回车与 XHTTP 同端口，填别的就是双端口）" "$XHTTP_PORT" udp
 elif [[ "$NEED_HY2" == 1 ]]; then
@@ -861,6 +899,11 @@ esac
 case "$ROUTING_MODE" in full|none) ;; *) die "ROUTING_MODE 只能是 full/none" ;; esac
 case "$SUB_MODE" in on|off) ;; *) die "SUB_MODE 只能是 on/off" ;; esac
 case "$HY2_HOPPING" in on|off) ;; *) die "HY2_HOPPING 只能是 on/off" ;; esac
+case "${XHTTP_SPLIT:-off}" in on|off) ;; *) die "XHTTP_SPLIT 只能是 on/off" ;; esac
+if [[ "${XHTTP_SPLIT:-off}" == on ]]; then
+  [[ -n "${XHTTP_DOWNLOAD_HOST:-}" ]] || die "上下行分离需要 XHTTP_DOWNLOAD_HOST（本机 IPv6 或 AAAA 域名）"
+  [[ "$XHTTP_DOWNLOAD_HOST" =~ ^[A-Za-z0-9.:-]+$ ]] || die "下行入口不合法: $XHTTP_DOWNLOAD_HOST"
+fi
 if [[ "$HY2_HOPPING" == on ]]; then
   HY2_HOP_RANGE="${HY2_HOP_RANGE:-20000-30000}"
   [[ "$HY2_HOP_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]] || die "跳跃端口段格式应为 起始-结束，如 20000-30000"
@@ -886,7 +929,7 @@ for _p in "$XHTTP_PORT" "$HY2_PORT"; do
     || die "节点端口不合法: $_p"
 done
 NODE_DESC=""
-[[ "$NEED_XHTTP" == 1 ]] && NODE_DESC="XHTTP+REALITY TCP $XHTTP_PORT（目标 $REALITY_DEST，SNI $REALITY_SNI）"
+[[ "$NEED_XHTTP" == 1 ]] && NODE_DESC="XHTTP+REALITY TCP $XHTTP_PORT（目标 $REALITY_DEST，SNI $REALITY_SNI$([[ "${XHTTP_SPLIT:-off}" == on ]] && echo "，上下行分离下行 $XHTTP_DOWNLOAD_HOST" || true)）"
 if [[ "$NEED_HY2" == 1 ]]; then
   [[ -n "$NODE_DESC" ]] && NODE_DESC="$NODE_DESC + "
   NODE_DESC="${NODE_DESC}Hysteria2 UDP $HY2_PORT（Salamander 混淆$([[ "$HY2_HOPPING" == on ]] && echo "，端口跳跃 $HY2_HOP_RANGE" || true)）"
