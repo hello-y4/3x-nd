@@ -271,6 +271,7 @@ build_clash_yaml() {
       public-key: $REALITY_PUBLIC_KEY
       short-id: "$REALITY_SHORT_ID"
       spider-x: "/$SPIDER_X"
+      support-x25519mlkem768: true
     xhttp-opts:
       path: /$XHTTP_PATH
       mode: auto
@@ -287,6 +288,8 @@ EOF
           public-key: $REALITY_PUBLIC_KEY
           short-id: "$REALITY_SHORT_ID"
           spider-x: "/$SPIDER_X"
+          support-x25519mlkem768: true
+      support-x25519mlkem768: true
         xhttp-opts:
           path: /$XHTTP_PATH
           mode: auto
