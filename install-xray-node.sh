@@ -1249,9 +1249,9 @@ REALITY_PRIVATE_KEY="$(awk -F': ' '/PrivateKey|Private key/{print $2}' <<<"$_key
 REALITY_PUBLIC_KEY="$(awk -F': ' '/PublicKey|Public key|Password/{print $2}' <<<"$_keys" | tr -d ' \r')"
 [[ -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] \
   || die "REALITY 密钥生成失败: $_keys"
-REALITY_SHORT_ID="$(rand_hex 4)"
+REALITY_SHORT_ID="$(rand_hex 1)"
 XHTTP_PATH=""
-SPIDER_X="$(rand_alnum 16)"
+SPIDER_X="$(rand_alnum 8)"
 # VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
 _enc=""
 [[ "${VLESS_ENC_MODE:-on}" == on ]] && _enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5)"
