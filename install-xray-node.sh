@@ -188,7 +188,7 @@ build_xray_config() {
                    decryption: $decryption},
         streamSettings: {
           network: "xhttp", security: "reality",
-          realitySettings: {show: false, xver: 0, target: $target,
+          realitySettings: {show: true, xver: 0, target: $target,
                             serverNames: [$sni], privateKey: $priv,
                             shortIds: [$sid]},
           xhttpSettings: {path: $path, host: "", mode: "auto"}
