@@ -339,7 +339,7 @@ geo-update-interval: 24
 # -------------------- TUN（默认关闭，由客户端管理） --------------------
 tun:
   enable: false
-  stack: system
+  stack: mixed
   dns-hijack:
     - "any:53"
     - "tcp://any:53"
