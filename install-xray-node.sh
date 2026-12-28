@@ -74,10 +74,10 @@ else
   C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_GREEN="" C_YELLOW="" C_RED=""
 fi
 ui_line()  { printf '%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$C_CYAN" "$C_RESET"; }
-ui_title() { printf '\n'; ui_line; printf '  %s%s%s\n' "$C_BOLD" "$1" "$C_RESET"; ui_line; }
-ui_ask() { printf '  %s›%s %s%s%s' "$C_CYAN" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"; }
+ui_title() { printf '\n'; ui_line; printf '  %s%s%s%s\n' "$C_BOLD" "$C_CYAN" "$1" "$C_RESET"; ui_line; }
+ui_ask() { printf '  %s›%s %s%s%s%s' "$C_GREEN" "$C_RESET" "$C_BOLD" "$C_CYAN" "$1" "$C_RESET"; }
 ui_opt() { # $1=编号 $2=标题 $3=说明 $4=徽标(可空) $5=编号颜色(默认黄)
-  printf '  %s[%s]%s %s%s%s%s' "${5:-$C_YELLOW}" "$1" "$C_RESET" "$C_BOLD" "${5:-}" "$2" "$C_RESET"
+  printf '  %s[%s]%s %s%s%s%s' "${5:-$C_CYAN}" "$1" "$C_RESET" "$C_BOLD" "${5:-}" "$2" "$C_RESET"
   [[ -n "${4:-}" ]] && printf ' %s（%s）%s' "$C_GREEN" "$4" "$C_RESET"
   printf '\n'
   if [[ -n "${3:-}" ]]; then printf '      %s%s%s\n' "$C_DIM" "$3" "$C_RESET"; fi
