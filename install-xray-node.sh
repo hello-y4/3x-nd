@@ -1250,7 +1250,7 @@ REALITY_PUBLIC_KEY="$(awk -F': ' '/PublicKey|Public key|Password/{print $2}' <<<
 [[ -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] \
   || die "REALITY 密钥生成失败: $_keys"
 REALITY_SHORT_ID="$(rand_hex 4)"
-XHTTP_PATH="$(rand_alnum 12)"
+XHTTP_PATH=""
 SPIDER_X="$(rand_alnum 16)"
 # VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
 _enc=""
