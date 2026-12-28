@@ -1154,10 +1154,15 @@ else
   if [[ -n "${CF_API_TOKEN:-}" ]]; then
     log "签发证书 $NODE_HOST（DNS 验证）"
     export CF_Token="$CF_API_TOKEN" CF_Zone_ID="$CF_ZONE_ID"
-    /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$NODE_HOST" \
-      || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
-         || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
-      || die "证书签发失败，检查 CF token 权限（Zone Read + DNS Edit）与 Zone ID"
+    if ! /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$NODE_HOST" \
+       && [[ ! -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
+          && ! -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]]; then
+      warn "DNS 验证签发失败（token 权限？），改用 80 端口验证（域名需已灰云指向本机、安全组放行 TCP 80）"
+      /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
+        || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
+           || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
+        || die "证书签发失败：检查 CF token 权限（Zone Read + DNS Edit），或手动灰云解析到本机并放行 TCP 80 后重跑"
+    fi
   else
     log "签发证书 $NODE_HOST（80 端口验证，域名需已灰云指向本机）"
     /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
