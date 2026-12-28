@@ -77,7 +77,7 @@ ui_line()  { printf '%s━━━━━━━━━━━━━━━━━━━
 ui_title() { printf '\n'; ui_line; printf '  %s%s%s\n' "$C_BOLD" "$1" "$C_RESET"; ui_line; }
 ui_ask() { printf '  %s›%s %s%s%s' "$C_CYAN" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"; }
 ui_opt() { # $1=编号 $2=标题 $3=说明 $4=徽标(可空) $5=编号颜色(默认黄)
-  printf '  %s[%s]%s %s%s%s' "${5:-$C_YELLOW}" "$1" "$C_RESET" "$C_BOLD" "$2" "$C_RESET"
+  printf '  %s[%s]%s %s%s%s%s' "${5:-$C_YELLOW}" "$1" "$C_RESET" "$C_BOLD" "${5:-}" "$2" "$C_RESET"
   [[ -n "${4:-}" ]] && printf ' %s（%s）%s' "$C_GREEN" "$4" "$C_RESET"
   printf '\n'
   if [[ -n "${3:-}" ]]; then printf '      %s%s%s\n' "$C_DIM" "$3" "$C_RESET"; fi
@@ -734,11 +734,11 @@ do_uninstall() {
 if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
   while true; do
     ui_title "3x-nd 主菜单（v$SCRIPT_VERSION）"
-    ui_opt 1 "系统更新" "apt update && apt upgrade -y"
-    ui_opt 2 "安装 BBR" "开启 BBR 拥塞控制"
+    ui_opt 1 "系统更新" "apt update && apt upgrade -y" "" "$C_CYAN"
+    ui_opt 2 "安装 BBR" "开启 BBR 拥塞控制" "" "$C_CYAN"
     ui_opt 3 "安装节点" "XHTTP+REALITY / Hysteria2（无面板）" "默认" "$C_GREEN"
-    ui_opt 4 "卸载节点" "删除服务与配置，保留证书和备份"
-    ui_opt 0 "退出" ""
+    ui_opt 4 "卸载节点" "删除服务与配置，保留证书和备份" "" "$C_RED"
+    ui_opt 0 "退出" "" "" "$C_YELLOW"
     ui_line
     ui_ask "输入 1/2/3/4/0"
     printf ' %s[3]%s: ' "$C_GREEN" "$C_RESET"
