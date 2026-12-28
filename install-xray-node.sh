@@ -32,7 +32,8 @@
 #   HY2_HOP_RANGE 跳跃端口段，默认 20000-30000（不能包含 HY2_PORT）
 #   REALITY_SNI   只填 SNI 域名，目标自动识别为 域名:443（填 域名:端口 可改目标端口）
 #   REALITY_DEST  可选，预设目标 域名:端口（给了就不再问 SNI）
-#   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque
+#   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque（注册复用，存 /etc/xray-node/warp-reg.json）
+#   BBR_MODE      BBR 拥塞控制 on | off，默认 on
 #   ROUTING_MODE  full | none，默认 full
 #   XRAY_VERSION  默认 latest，可填 v26.12.22
 #   SUB_MODE      订阅短链服务 on | off，默认 on
@@ -48,7 +49,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.6.0"
+SCRIPT_VERSION="0.7.0"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -835,6 +836,7 @@ else
 fi
 prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
+prompt_yn BBR_MODE "BBR 拥塞控制" "开启" "关闭" "on" "off" "y"
 prompt_yn SUB_MODE "订阅短链" "开启（自定义端口+路径）" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
   if [[ -z "${SUB_PORT:-}" ]]; then
@@ -898,6 +900,7 @@ case "$WARP_MODE" in
 esac
 case "$ROUTING_MODE" in full|none) ;; *) die "ROUTING_MODE 只能是 full/none" ;; esac
 case "$SUB_MODE" in on|off) ;; *) die "SUB_MODE 只能是 on/off" ;; esac
+case "${BBR_MODE:-on}" in on|off) ;; *) die "BBR_MODE 只能是 on/off" ;; esac
 case "$HY2_HOPPING" in on|off) ;; *) die "HY2_HOPPING 只能是 on/off" ;; esac
 case "${XHTTP_SPLIT:-off}" in on|off) ;; *) die "XHTTP_SPLIT 只能是 on/off" ;; esac
 if [[ "${XHTTP_SPLIT:-off}" == on ]]; then
@@ -1121,6 +1124,16 @@ if [[ "$NEED_HY2" == 1 ]]; then
   chmod 644 "$CERT_DIR/fullchain.pem"
 fi
 
+# ---------- BBR ----------
+if [[ "${BBR_MODE:-on}" == on ]]; then
+  cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+SYSCTL_EOF
+  sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || true
+  log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+fi
+
 # ---------- 安装 Xray-core（官方 release） ----------
 if [[ "$XRAY_VERSION" == latest ]]; then
   XRAY_VERSION="$(curl -fsSL --max-time 15 https://api.github.com/repos/XTLS/Xray-core/releases/latest \
@@ -1240,8 +1253,14 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
   jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
 }
 if [[ "$WARP_MODE" == warp-masque ]]; then
-  log "注册 WARP 设备并生成 warp-masque 出站"
-  if register_warp_masque; then
+  if [[ -f "$CONFIG_DIR/warp-reg.json" ]] && jq -e '.publicKey and (.address | length > 0)' "$CONFIG_DIR/warp-reg.json" >/dev/null 2>&1; then
+    cp -a "$CONFIG_DIR/warp-reg.json" "$TMPDIR_WORK/warp-reg.json"
+    log "复用已有 WARP 设备注册（出口保持不变）"
+    build_warp_outbound "$TMPDIR_WORK/warp-reg.json" >"$TMPDIR_WORK/warp-outbound.json"
+    WARP_OUTBOUND_FILE="$TMPDIR_WORK/warp-outbound.json"
+    EXIT_TAG="warp-masque"
+  elif register_warp_masque; then
+    install -m 600 "$TMPDIR_WORK/warp-reg.json" "$CONFIG_DIR/warp-reg.json"
     build_warp_outbound "$TMPDIR_WORK/warp-reg.json" >"$TMPDIR_WORK/warp-outbound.json"
     WARP_OUTBOUND_FILE="$TMPDIR_WORK/warp-outbound.json"
     EXIT_TAG="warp-masque"
@@ -1447,6 +1466,15 @@ else
   systemctl stop xray-node-sub >/dev/null 2>&1 || true
   systemctl disable xray-node-sub >/dev/null 2>&1 || true
 fi
+# 装完自检：节点端口监听
+SELF_CHECK=""
+if [[ "$NEED_XHTTP" == 1 ]]; then
+  ss -tln 2>/dev/null | grep -q ":$XHTTP_PORT " && SELF_CHECK="XHTTP TCP $XHTTP_PORT 监听正常" || SELF_CHECK="XHTTP TCP $XHTTP_PORT 未监听，查 journalctl -u xray-node"
+fi
+if [[ "$NEED_HY2" == 1 ]]; then
+  ss -uln 2>/dev/null | grep -q ":$HY2_PORT " && SELF_CHECK="$SELF_CHECK；Hy2 UDP $HY2_PORT 监听正常" || SELF_CHECK="$SELF_CHECK；Hy2 UDP $HY2_PORT 未监听"
+fi
+log "自检：$SELF_CHECK"
 umask 077
 cat >"$SUMMARY" <<EOF
 Xray 节点汇总（$(date '+%F %T')，脚本 v$SCRIPT_VERSION，无面板）
@@ -1457,7 +1485,8 @@ Xray 版本:  $XRAY_VERSION
 路由:       $ROUTING_MODE（完整 9 条，Geodata 每天 04:00 从 Loyalsoldier 自动更新）
 ${XHTTP_SUMMARY}${HY2_SUMMARY}配置文件:   $CONFIG_DIR/config.json
 Clash 配置: $CLASH_FILE
-${SUB_SUMMARY}服务:       systemctl status xray-node
+${SUB_SUMMARY}自检:       $SELF_CHECK
+服务:       systemctl status xray-node
 
 v2rayN 订阅:
 $LINKS_BLOCK

@@ -17,3 +17,11 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/3x-nd/main/install-xray-no
 交互输入，每项回车用默认值。重跑默认全新安装，凭据重新生成，旧链接作废。
 
 汇总写 `/root/xray-node-summary.txt`，Clash 配置写 `/root/xray-node-clash.yaml`。
+
+## 卸载
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hello-y4/3x-nd/main/uninstall.sh -o /tmp/uninstall.sh && sudo bash /tmp/uninstall.sh
+```
+
+列清单确认后删除服务和配置，保留 acme.sh 证书和备份目录。
