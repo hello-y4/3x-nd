@@ -1090,17 +1090,20 @@ if [[ -n "${CF_API_TOKEN:-}" ]]; then
   printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' \
     "$CF_API_TOKEN" >"$_cfg"; chmod 600 "$_cfg"
   log "创建/更新 A 记录 $NODE_HOST -> $PUBLIC_IP（灰云）"
-  _existing_id="$(curl -fsS -K "$_cfg" \
-    "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$NODE_HOST" \
-    | jq -r '.result[0].id // empty')"
+  _existing_resp="$(curl -sS -K "$_cfg" \
+    "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$NODE_HOST" || true)"
+  _existing_id="$(jq -r '.result[0].id // empty' <<<"$_existing_resp" 2>/dev/null || true)"
+  if [[ "$(jq -r '.success // false' <<<"$_existing_resp" 2>/dev/null)" != true ]]; then
+    warn "查 A 记录失败：$(jq -r '.errors[0].message // "未知错误"' <<<"$_existing_resp" 2>/dev/null)（检查 token 的 DNS 编辑权限），继续"
+  fi
   jq -n --arg name "$NODE_HOST" --arg ip "$PUBLIC_IP" \
     '{type:"A",name:$name,content:$ip,ttl:1,proxied:false}' >"$TMPDIR_WORK/dns.json"
   if [[ -n "$_existing_id" ]]; then
-    curl -fsS -K "$_cfg" -X PUT --data @"$TMPDIR_WORK/dns.json" \
+    curl -sS -K "$_cfg" -X PUT --data @"$TMPDIR_WORK/dns.json" \
       "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records/$_existing_id" \
       | jq -e '.success' >/dev/null || warn "A 记录更新失败（可能与现有 CNAME 冲突），继续"
   else
-    curl -fsS -K "$_cfg" -X POST --data @"$TMPDIR_WORK/dns.json" \
+    curl -sS -K "$_cfg" -X POST --data @"$TMPDIR_WORK/dns.json" \
       "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records" \
       | jq -e '.success' >/dev/null || warn "A 记录创建失败（可能与现有 CNAME 冲突），继续"
   fi
