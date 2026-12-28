@@ -771,7 +771,7 @@ if [[ -z "$DOMAIN" ]]; then
 else
   [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "域名格式不对: $DOMAIN"
   if [[ -z "${NODE_SUB:-}" && -t 0 ]]; then
-    ui_ask "节点子域名前缀"
+    ui_ask "节点子域名（前缀或完整域名）"
     printf ' %s（自定义输入 / 回车随机生成）%s: ' "$C_DIM" "$C_RESET"
     read -r NODE_SUB || true
   fi
@@ -781,7 +781,9 @@ else
     [[ "$NODE_SUB" =~ ^[0-9] ]] && NODE_SUB="a${NODE_SUB:1}"
     printf '      %s→ 随机前缀: %s%s\n' "$C_GREEN" "$NODE_SUB" "$C_RESET"
   fi
-  [[ "$NODE_SUB" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] \
+  # 填完整域名也认：test.olt.us.ci -> 前缀 test；多级前缀 test.a 也认
+  NODE_SUB="${NODE_SUB%.$DOMAIN}"
+  [[ "$NODE_SUB" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$NODE_SUB" != *".."* ]] \
     || die "子域名前缀不合法: $NODE_SUB"
   NODE_HOST="$NODE_SUB.$DOMAIN"
 fi
