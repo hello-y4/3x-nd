@@ -755,7 +755,7 @@ if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
 fi
 
 ui_title "Xray 节点搭建（无面板，XHTTP + Hy2）"
-prompt DOMAIN "根域名（如 example.com，回车用公网 IP）" ""
+prompt DOMAIN "节点域名（如 node.example.com，回车用公网 IP）" ""
 DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN%/}"
 IP_MODE=0
 if [[ -z "$DOMAIN" ]]; then
@@ -769,23 +769,8 @@ if [[ -z "$DOMAIN" ]]; then
   NODE_HOST="$PUBLIC_IP"
   log "IP 直连模式: $PUBLIC_IP（自动申请 IP 证书，失败回退自签）"
 else
-  [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "域名格式不对: $DOMAIN"
-  if [[ -z "${NODE_SUB:-}" && -t 0 ]]; then
-    ui_ask "节点子域名（前缀或完整域名）"
-    printf ' %s（自定义输入 / 回车随机生成）%s: ' "$C_DIM" "$C_RESET"
-    read -r NODE_SUB || true
-  fi
-  if [[ -z "${NODE_SUB:-}" ]]; then
-    _chars="abcdefghijklmnopqrstuvwxyz0123456789" NODE_SUB=""
-    for _i in 1 2 3 4 5 6; do NODE_SUB+="${_chars:RANDOM%36:1}"; done
-    [[ "$NODE_SUB" =~ ^[0-9] ]] && NODE_SUB="a${NODE_SUB:1}"
-    printf '      %s→ 随机前缀: %s%s\n' "$C_GREEN" "$NODE_SUB" "$C_RESET"
-  fi
-  # 填完整域名也认：test.olt.us.ci -> 前缀 test；多级前缀 test.a 也认
-  NODE_SUB="${NODE_SUB%.$DOMAIN}"
-  [[ "$NODE_SUB" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$NODE_SUB" != *".."* ]] \
-    || die "子域名前缀不合法: $NODE_SUB"
-  NODE_HOST="$NODE_SUB.$DOMAIN"
+  [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ && "$DOMAIN" != *".."* ]] || die "域名格式不对: $DOMAIN"
+  NODE_HOST="$DOMAIN"
 fi
 
 if [[ -z "${NODE_MODE:-}" && -t 0 ]]; then
