@@ -270,6 +270,7 @@ build_clash_yaml() {
     reality-opts:
       public-key: $REALITY_PUBLIC_KEY
       short-id: "$REALITY_SHORT_ID"
+      spider-x: "/$SPIDER_X"
     xhttp-opts:
       path: /$XHTTP_PATH
       mode: auto
@@ -285,6 +286,7 @@ EOF
         reality-opts:
           public-key: $REALITY_PUBLIC_KEY
           short-id: "$REALITY_SHORT_ID"
+          spider-x: "/$SPIDER_X"
         xhttp-opts:
           path: /$XHTTP_PATH
           mode: auto
