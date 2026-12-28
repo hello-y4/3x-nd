@@ -185,7 +185,7 @@ build_xray_config() {
       (if $needXhttp == 1 then [{
         tag: "xhttp-in", listen: "::", port: $xhttpPort, protocol: "vless",
         settings: {clients: [{id: $uuid, flow: "", email: "user1"}],
-                   decryption: $decryption, fallbacks: []},
+                   decryption: $decryption},
         streamSettings: {
           network: "xhttp", security: "reality",
           realitySettings: {show: false, xver: 0, target: $target,
