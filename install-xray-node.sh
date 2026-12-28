@@ -531,7 +531,7 @@ YAML
 # 订阅短链服务（python3 标准库，只认两条精确路径，其余 404，不记访问日志）
 build_sub_server_py() {
   cat <<'PYEOF'
-import os, ssl
+import os, socket, ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ["SUB_PORT"])
@@ -570,7 +570,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+class DualStackServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+try:
+    server = DualStackServer(("::", PORT), Handler)
+except OSError:
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
 cert = os.environ.get("SUB_CERT", "")
 key = os.environ.get("SUB_KEY", "")
 if cert and key:
