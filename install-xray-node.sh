@@ -322,7 +322,7 @@ allow-lan: false
 bind-address: 127.0.0.1
 mode: rule
 log-level: warning
-ipv6: false                         # 禁用 IPv6 DNS AAAA 返回
+ipv6: true
 tcp-concurrent: true
 unified-delay: true
 keep-alive-idle: 600
@@ -339,7 +339,7 @@ geo-update-interval: 24
 # -------------------- TUN（默认关闭，由客户端管理） --------------------
 tun:
   enable: false
-  stack: mixed
+  stack: system
   dns-hijack:
     - "any:53"
     - "tcp://any:53"
