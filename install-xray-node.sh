@@ -1056,7 +1056,7 @@ trap 'warn "脚本在第 $LINENO 行出错，已停止。已完成步骤不会�
 log "系统更新并安装依赖"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y || { warn "apt update 失败，移除 cloudflared 源后重试"; rm -f /etc/apt/sources.list.d/cloudflared.list; apt-get update -y; }
-apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3 ca-certificates iproute2 openssl cron socat
+apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3 ca-certificates iproute2 openssl cron socat qrencode
 systemctl enable --now cron >/dev/null 2>&1 || true
 
 if [[ -z "${PUBLIC_IP:-}" ]]; then
@@ -1569,6 +1569,17 @@ $([[ "$SUB_MODE" == on ]] && printf '  %sv2rayN 短链%s: %s\n  %sClash 短链%s
   ${C_BOLD}汇总${C_RESET}: $SUMMARY
   ${C_BOLD}出口${C_RESET}: $EXIT_TAG${WARP_FAIL:+（$WARP_FAIL）}
 EOF
+if [[ -t 1 ]] && command -v qrencode >/dev/null; then
+  if [[ "$SUB_MODE" == on ]]; then
+    printf '  %sv2rayN 短链二维码%s\n' "$C_BOLD" "$C_RESET"
+    qrencode -t ANSIUTF8 "$SUB_V2RAYN_URL"
+    printf '  %sClash 短链二维码%s\n' "$C_BOLD" "$C_RESET"
+    qrencode -t ANSIUTF8 "$SUB_CLASH_URL"
+  else
+    [[ "$NEED_XHTTP" == 1 ]] && { printf '  %sXHTTP 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "$VLESS_LINK"; }
+    [[ "$NEED_HY2" == 1 ]] && { printf '  %sHy2 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "$HY2_LINK"; }
+  fi
+fi
 ui_line
 _fw_hint=""
 [[ "$NEED_XHTTP" == 1 ]] && _fw_hint="TCP $XHTTP_PORT"
