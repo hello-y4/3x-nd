@@ -902,7 +902,6 @@ fi
 prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
 prompt_yn BBR_MODE "BBR 拥塞控制" "开启" "关闭" "on" "off" "y"
-prompt_yn UPDATE_MODE "系统更新" "更新" "跳过" "on" "off" "y"
 prompt_yn SUB_MODE "订阅短链" "开启（自定义端口+路径）" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
   if [[ -z "${SUB_PORT:-}" ]]; then
@@ -1189,13 +1188,6 @@ fi
 if [[ "$NEED_HY2" == 1 ]]; then
   chmod 600 "$CERT_DIR/key.pem"
   chmod 644 "$CERT_DIR/fullchain.pem"
-fi
-
-# ---------- 系统更新 ----------
-if [[ "${UPDATE_MODE:-on}" == on ]]; then
-  log "系统更新（apt update && apt upgrade -y）"
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq \
-    || warn "系统更新未完全成功，继续安装"
 fi
 
 # ---------- BBR ----------
