@@ -745,9 +745,9 @@ do_uninstall() {
 }
 if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
   while true; do
-    ui_title "XHTTP+REALITY / Hysteria2（无面板）"
+    ui_title "XHTTP+REALITY | Hysteria2（无面板）"
     ui_opt 1 "系统更新" "" "" "$C_CYAN"
-    ui_opt 2 "安装 BBR" "" "" "$C_CYAN"
+    ui_opt 2 "安装BBR" "" "" "$C_CYAN"
     ui_opt 3 "安装节点" "" "默认" "$C_GREEN"
     ui_opt 4 "卸载节点" "" "" "$C_RED"
     ui_opt 0 "退出" "" "" "$C_YELLOW"
