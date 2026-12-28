@@ -236,10 +236,10 @@ build_vless_link() {
       --arg sni "$REALITY_SNI" --arg pbk "$REALITY_PUBLIC_KEY" --arg sid "$REALITY_SHORT_ID" \
       --arg spx "/${SPIDER_X:-}" --arg path "/$XHTTP_PATH" \
       '{downloadSettings:{address:$a,port:$port,network:"xhttp",security:"reality",
-        realitySettings:{serverName:$sni,fingerprint:"firefox",publicKey:$pbk,shortId:$sid,spiderX:$spx},
+        realitySettings:{serverName:$sni,fingerprint:"chrome",publicKey:$pbk,shortId:$sid,spiderX:$spx},
         xhttpSettings:{path:$path,host:"",mode:"auto"}}}' | jq -Rr @uri)"
   fi
-  printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=firefox&pbk=%s&sid=%s&spx=%%2F%s&type=xhttp&path=%%2F%s&mode=auto%s#xhttp-reality' \
+  printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=xhttp&path=%%2F%s&mode=auto%s#xhttp-reality' \
     "$CLIENT_UUID" "$NODE_HOST" "${XHTTP_PORT:-443}" "${VLESS_ENCRYPTION:-none}" "$REALITY_SNI" \
     "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "${SPIDER_X:-}" "$XHTTP_PATH" "$extra"
 }
@@ -266,7 +266,7 @@ build_clash_yaml() {
     tls: true
     udp: true
     servername: $REALITY_SNI
-    client-fingerprint: firefox
+    client-fingerprint: chrome
     reality-opts:
       public-key: $REALITY_PUBLIC_KEY
       short-id: "$REALITY_SHORT_ID"
@@ -282,7 +282,7 @@ EOF
         port: ${XHTTP_PORT:-443}
         tls: true
         servername: $REALITY_SNI
-        client-fingerprint: firefox
+        client-fingerprint: chrome
         reality-opts:
           public-key: $REALITY_PUBLIC_KEY
           short-id: "$REALITY_SHORT_ID"
