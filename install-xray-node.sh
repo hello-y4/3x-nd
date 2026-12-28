@@ -735,7 +735,7 @@ if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
   while true; do
     ui_title "3x-nd 主菜单（v$SCRIPT_VERSION）"
     ui_opt 1 "系统更新" "apt update && apt upgrade -y"
-    ui_opt 2 "BBR" "开启 BBR 拥塞控制"
+    ui_opt 2 "安装 BBR" "开启 BBR 拥塞控制"
     ui_opt 3 "安装节点" "XHTTP+REALITY / Hysteria2（无面板）" "默认" "$C_GREEN"
     ui_opt 4 "卸载节点" "删除服务与配置，保留证书和备份"
     ui_opt 0 "退出" ""
