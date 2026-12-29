@@ -9,7 +9,7 @@
 #   出口选直连时兜底改 direct。Geodata 每天 04:00 自动更新（Loyalsoldier）。
 #   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
 #   并内置订阅短链服务（自定义端口+路径，v2rayN/Clash 两条，有真证书走 HTTPS）。
-#   没有面板；汇总写 /root/xray-node-summary.txt（600），
+#   没有面板；汇总写 /usr/x-nd-summary.txt（600），
 #   Clash 配置写 /root/xray-node-clash.yaml。
 #
 # 用法：
@@ -95,7 +95,7 @@ rand_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 INSTALL_DIR="/usr/local/xray-node"
 CONFIG_DIR="/etc/xray-node"
 CERT_DIR="$CONFIG_DIR/cert"
-SUMMARY="/root/xray-node-summary.txt"
+SUMMARY="/usr/x-nd-summary.txt"
 CLASH_FILE="/root/xray-node-clash.yaml"
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
@@ -743,7 +743,7 @@ do_uninstall() {
   done
   rm -f /etc/sysctl.d/99-xray-node-bbr.conf
   rm -rf /usr/local/xray-node /etc/xray-node
-  rm -f /root/xray-node-summary.txt /root/xray-node-clash.yaml
+  rm -f /usr/x-nd-summary.txt /root/xray-node-clash.yaml
   log "卸载完成（acme.sh 证书保留）"
 }
 do_reboot() {

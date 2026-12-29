@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/install-xray-nod
 
 首菜单：系统更新 / 安装 BBR / 安装节点（默认）/ 卸载节点 / 系统重启 / 退出。交互输入，每项回车用默认值。重跑默认全新安装，凭据重新生成，旧链接作废。
 
-汇总写 `/root/xray-node-summary.txt`，Clash 配置写 `/root/xray-node-clash.yaml`。
+汇总写 `/usr/x-nd-summary.txt`，Clash 配置写 `/root/xray-node-clash.yaml`。
 
 ## 卸载
 
