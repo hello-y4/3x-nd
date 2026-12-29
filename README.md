@@ -25,4 +25,4 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/install-xray-nod
 curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/uninstall.sh -o /tmp/uninstall.sh && sudo bash /tmp/uninstall.sh
 ```
 
-列清单确认后删除服务和配置，保留 acme.sh 证书和备份目录。
+列清单确认后删除服务和配置，保留 acme.sh 证书。

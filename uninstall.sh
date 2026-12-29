@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# x-nd 一键卸载：列清单，输入 yes 才删。保留 acme.sh 证书和备份目录。
+# x-nd 一键卸载：列清单，输入 yes 才删。保留 acme.sh 证书。
 set -u
 [[ $EUID -eq 0 ]] || { echo "请用 root 运行：sudo bash $0"; exit 1; }
 echo "将删除："
@@ -7,7 +7,7 @@ echo "  服务 xray-node / xray-node-sub / xray-node-hop"
 echo "  /usr/local/xray-node  /etc/xray-node"
 echo "  /root/xray-node-summary.txt  /root/xray-node-clash.yaml"
 echo "  BBR sysctl 配置、Hy2 跳跃 iptables 规则"
-echo "保留：acme.sh 及其证书、/root/xray-node-backup-* 备份"
+echo "保留：acme.sh 及其证书"
 read -r -p "输入 yes 确认删除: " ans
 [[ "$ans" == yes ]] || { echo "已取消"; exit 0; }
 for s in xray-node xray-node-sub xray-node-hop; do
@@ -25,4 +25,4 @@ done
 rm -f /etc/sysctl.d/99-xray-node-bbr.conf
 rm -rf /usr/local/xray-node /etc/xray-node
 rm -f /root/xray-node-summary.txt /root/xray-node-clash.yaml
-echo "卸载完成。acme.sh 证书和备份目录保留，未动。"
+echo "卸载完成。acme.sh 证书保留，未动。"
