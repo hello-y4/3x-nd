@@ -35,7 +35,6 @@
 #   REALITY_DEST  可选，预设目标 域名:端口（给了就不再问 SNI）
 #   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque（注册复用，存 /etc/xray-node/warp-reg.json）
 #   BBR_MODE      BBR 拥塞控制 on | off，默认 on
-#   UPDATE_MODE   系统更新（apt update && apt upgrade -y）on | off，默认 on
 #   ROUTING_MODE  full | none，默认 full
 #   XRAY_VERSION  默认 latest，可填 v26.12.22
 #   SUB_MODE      订阅短链服务 on | off，默认 on
@@ -980,7 +979,6 @@ esac
 case "$ROUTING_MODE" in full|none) ;; *) die "ROUTING_MODE 只能是 full/none" ;; esac
 case "$SUB_MODE" in on|off) ;; *) die "SUB_MODE 只能是 on/off" ;; esac
 case "${BBR_MODE:-on}" in on|off) ;; *) die "BBR_MODE 只能是 on/off" ;; esac
-case "${UPDATE_MODE:-on}" in on|off) ;; *) die "UPDATE_MODE 只能是 on/off" ;; esac
 case "$HY2_HOPPING" in on|off) ;; *) die "HY2_HOPPING 只能是 on/off" ;; esac
 case "${XHTTP_SPLIT:-off}" in on|off) ;; *) die "XHTTP_SPLIT 只能是 on/off" ;; esac
 if [[ "${XHTTP_SPLIT:-off}" == on ]]; then
