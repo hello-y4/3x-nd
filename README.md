@@ -5,6 +5,7 @@
 - 节点：XHTTP+REALITY（TCP）/ Hysteria2（UDP），可单选或全选，端口可同可双，灰云直连
 - 出口默认 warp-masque（脚本直连 Cloudflare 注册 WARP 设备），完整 9 条路由，Geodata 每天 04:00 自动更新
 - 内置订阅短链服务：自定义端口和路径，v2rayN / Clash 两条，有真证书走 HTTPS
+- XHTTP+REALITY 可选上下行分离（上行 IPv4 / 下行 IPv6，同机，默认关）
 - Hy2 可选端口跳跃（默认关，端口段可自定义）
 - IP 模式自动申请 Let's Encrypt IP 证书并自动续期；域名模式用 Cloudflare DNS 验证
 
