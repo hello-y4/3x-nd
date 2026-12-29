@@ -5,7 +5,7 @@ set -u
 echo "将删除："
 echo "  服务 xray-node / xray-node-sub / xray-node-hop"
 echo "  /usr/local/xray-node  /etc/xray-node"
-echo "  /usr/x-nd-summary.txt  /root/xray-node-clash.yaml"
+echo "  /usr/x-nd-summary.txt  /usr/x-nd-clash.yaml"
 echo "  BBR sysctl 配置、Hy2 跳跃 iptables 规则"
 echo "保留：acme.sh 及其证书"
 read -r -p "输入 yes 确认删除: " ans
@@ -24,5 +24,5 @@ for IPT in iptables ip6tables; do
 done
 rm -f /etc/sysctl.d/99-xray-node-bbr.conf
 rm -rf /usr/local/xray-node /etc/xray-node
-rm -f /usr/x-nd-summary.txt /root/xray-node-clash.yaml
+rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml
 echo "卸载完成。acme.sh 证书保留，未动。"

@@ -10,7 +10,7 @@
 #   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
 #   并内置订阅短链服务（自定义端口+路径，v2rayN/Clash 两条，有真证书走 HTTPS）。
 #   没有面板；汇总写 /usr/x-nd-summary.txt（600），
-#   Clash 配置写 /root/xray-node-clash.yaml。
+#   Clash 配置写 /usr/x-nd-clash.yaml。
 #
 # 用法：
 #   sudo bash install-xray-node.sh            # 交互输入
@@ -96,7 +96,7 @@ INSTALL_DIR="/usr/local/xray-node"
 CONFIG_DIR="/etc/xray-node"
 CERT_DIR="$CONFIG_DIR/cert"
 SUMMARY="/usr/x-nd-summary.txt"
-CLASH_FILE="/root/xray-node-clash.yaml"
+CLASH_FILE="/usr/x-nd-clash.yaml"
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
 build_routing_rules() { # $1=出口标签 warp-masque|direct
@@ -743,7 +743,7 @@ do_uninstall() {
   done
   rm -f /etc/sysctl.d/99-xray-node-bbr.conf
   rm -rf /usr/local/xray-node /etc/xray-node
-  rm -f /usr/x-nd-summary.txt /root/xray-node-clash.yaml
+  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml
   log "卸载完成（acme.sh 证书保留）"
 }
 do_reboot() {
