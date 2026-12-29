@@ -63,6 +63,7 @@ for arg in "$@"; do
   esac
 done
 
+# ---------- 工具函数（日志 / 界面 / 随机数） ----------
 log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
@@ -535,6 +536,7 @@ YAML
 }
 
 # 订阅短链服务（python3 标准库，只认两条精确路径，其余 404，不记访问日志）
+# ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
 import os, socket, ssl
@@ -811,6 +813,7 @@ NEED_XHTTP=0; [[ "$NODE_MODE" == both || "$NODE_MODE" == xhttp ]] && NEED_XHTTP=
 NEED_HY2=0; [[ "$NODE_MODE" == both || "$NODE_MODE" == hy2 ]] && NEED_HY2=1
 
 # 端口占用检测（首次安装时用；重装时端口是自己的服务占着，不检测）
+# ---------- 端口检查与询问 ----------
 port_in_use() { # $1=tcp|udp $2=端口
   [[ -x "$INSTALL_DIR/xray" ]] && return 1
   command -v python3 >/dev/null || return 1
@@ -1134,6 +1137,7 @@ install_acme() {
       curl -fsSL https://get.acme.sh | sh
     fi
   fi
+  /root/.acme.sh/acme.sh --install-cronjob >/dev/null 2>&1 || true
   # 清掉旧版本存下的 admin@IP 无效邮箱（LE invalidContact），否则不填邮箱也会带上
   if [[ -d /root/.acme.sh ]]; then
     grep -rlE "ACCOUNT_EMAIL=.*@[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" \
