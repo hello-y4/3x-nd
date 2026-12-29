@@ -8,6 +8,7 @@
 - XHTTP+REALITY 可选上下行分离（上行 IPv4 / 下行 IPv6，同机，默认关）
 - Hy2 可选端口跳跃（默认关，端口段可自定义）
 - IP 模式自动申请 Let's Encrypt IP 证书并自动续期；域名模式用 Cloudflare DNS 验证
+- 安装成功后自动清理残余：/tmp 临时/下载文件、/root 与 /tmp 的 wget 副本（*.sh.1 等）、旧备份目录（xray-node-backup-* / argo-node-backup-*）；汇总、Clash 配置、证书、配置不动
 
 ## 使用
 
