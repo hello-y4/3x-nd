@@ -328,7 +328,7 @@ allow-lan: false
 bind-address: 127.0.0.1
 mode: rule
 log-level: warning
-ipv6: true
+ipv6: false
 tcp-concurrent: true
 unified-delay: true
 keep-alive-idle: 600
@@ -386,7 +386,7 @@ profile:
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  ipv6: true
+  ipv6: false
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter-mode: blacklist
