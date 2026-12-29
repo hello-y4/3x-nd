@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 3x-nd 一键卸载：列清单，输入 yes 才删。保留 acme.sh 证书和备份目录。
+# x-nd 一键卸载：列清单，输入 yes 才删。保留 acme.sh 证书和备份目录。
 set -u
 [[ $EUID -eq 0 ]] || { echo "请用 root 运行：sudo bash $0"; exit 1; }
 echo "将删除："
