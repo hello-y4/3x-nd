@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.6"
+SCRIPT_VERSION="0.9.7"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -1392,7 +1392,6 @@ else
           && ! -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]]; then
       warn "DNS 验证签发失败（token 权限？），改用 80 端口验证（域名需已灰云指向本机、安全组放行 TCP 80）"
       ensure_ufw_80
-      ensure_ufw_80
     /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
         || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
            || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
@@ -1400,6 +1399,7 @@ else
     fi
   else
     log "签发证书 $NODE_HOST（80 端口验证，域名需已灰云指向本机）"
+    ensure_ufw_80
     /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
       || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
          || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
@@ -1558,12 +1558,13 @@ if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active
   [[ "$HY2_HOPPING" == on ]] && ufw allow "${HY2_HOP_RANGE/-/:}/udp" >/dev/null
   [[ "$SUB_MODE" == on ]] && ufw allow "$SUB_PORT/tcp" >/dev/null
   {
+    [[ -f "$CONFIG_DIR/ufw-rules.txt" ]] && cat "$CONFIG_DIR/ufw-rules.txt"
     [[ "$NEED_XHTTP" == 1 ]] && echo "$XHTTP_PORT/tcp"
     [[ "$NEED_HY2" == 1 ]] && echo "$HY2_PORT/udp"
     [[ "$HY2_HOPPING" == on ]] && echo "${HY2_HOP_RANGE/-/:}/udp"
     [[ "$SUB_MODE" == on ]] && echo "$SUB_PORT/tcp"
     [[ "${ACME_STANDALONE:-0}" == 1 ]] && echo "80/tcp"
-  } >"$CONFIG_DIR/ufw-rules.txt" || true
+  } | sort -u >"$CONFIG_DIR/ufw-rules.txt.tmp" && mv "$CONFIG_DIR/ufw-rules.txt.tmp" "$CONFIG_DIR/ufw-rules.txt" || true
   log "ufw 已放行节点端口"
 fi
 
