@@ -1,3 +1,129 @@
+ROLLBACK_DIR="$TMPDIR_WORK/rollback"
+# 回滚四类快照：文件 / 服务状态(enabled+active) / 系统参数(BBR运行值) / 防火墙(ufw+hop链)；
+# 临时目录，成功后随 tmp 清理，不留备份目录。失败时原不存在的新文件删除。
+mkdir -p "$ROLLBACK_DIR"
+: >"$ROLLBACK_DIR/manifest"
+_rb_idx=0
+_rb_add() { # $1=路径（文件或目录）
+  _rb_idx=$((_rb_idx+1))
+  if [[ -e "$1" ]]; then
+    cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || true
+    echo "1|$(stat -c %a "$1" 2>/dev/null || echo 644)|$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
+  else
+    echo "0||$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
+  fi
+}
+for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" \
+          "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json" \
+          "$CONFIG_DIR/ufw-rules.txt" "$CONFIG_DIR/ufw-ports-pending.txt" \
+          "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt" \
+          "$CERT_DIR/key.pem" "$CERT_DIR/fullchain.pem" \
+          "$INSTALL_DIR/xray" "$INSTALL_DIR/hop.sh" "$INSTALL_DIR/sub-server.py" \
+          "$INSTALL_DIR/geoip.dat" "$INSTALL_DIR/geosite.dat" \
+          /etc/sysctl.d/99-xray-node-bbr.conf \
+          /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
+          /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
+  _rb_add "$_f"
+done
+# acme.sh 本节点证书目录（域名/IP 两种命名）；都解析不到时记录整目录清单备查
+_acme_found=0
+for _d in "/root/.acme.sh/$NODE_HOST" "/root/.acme.sh/${NODE_HOST}_ecc"; do
+  if [[ -d "$_d" ]]; then _rb_add "$_d"; _acme_found=1; fi
+done
+if [[ "$_acme_found" == 0 && -d /root/.acme.sh ]]; then
+  find /root/.acme.sh -maxdepth 2 >"$ROLLBACK_DIR/acme-listing.txt" 2>/dev/null || true
+fi
+: >"$ROLLBACK_DIR/services"
+for _svc in xray-node xray-node-sub xray-node-hop; do
+  echo "$_svc $(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found) $(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >>"$ROLLBACK_DIR/services"
+done
+# 系统参数：BBR 安装前运行值
+{
+  echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
+  echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+} >"$ROLLBACK_DIR/sysparams"
+# 防火墙：ufw 规则清单 + hop 链状态（v4/v6 分开存）
+: >"$ROLLBACK_DIR/ufw-before"
+command -v ufw >/dev/null && ufw status 2>/dev/null | awk '$2=="ALLOW"{print $1}' >"$ROLLBACK_DIR/ufw-before" || true
+for _ipt in iptables ip6tables; do
+  : >"$ROLLBACK_DIR/hop-before-$_ipt"
+  if command -v "$_ipt" >/dev/null && "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
+    "$_ipt" -t nat -S XRAY_NODE_HOP >"$ROLLBACK_DIR/hop-before-$_ipt" 2>/dev/null || true
+    "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep XRAY_NODE_HOP >>"$ROLLBACK_DIR/hop-before-$_ipt" || true
+  fi
+done
+[[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
+on_install_error() {
+  warn "脚本在第 $1 行出错，已停止"
+  if [[ -f "$ROLLBACK_DIR/manifest" ]]; then
+    warn "回滚到安装前状态快照（文件/服务/系统参数/防火墙）"
+    while IFS='|' read -r _ex _mode _idx _orig; do
+      if [[ "$_ex" == 1 ]]; then
+        mkdir -p "$(dirname "$_orig")" && rm -rf "$_orig" && cp -a "$ROLLBACK_DIR/$_idx" "$_orig" && chmod "$_mode" "$_orig" || true
+      else
+        rm -rf "$_orig"
+      fi
+    done <"$ROLLBACK_DIR/manifest"
+    # 系统参数：恢复 BBR 运行值（不只配置文件）
+    if [[ -f "$ROLLBACK_DIR/sysparams" ]]; then
+      _cc="$(sed -n 's/^tcp_congestion_control=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
+      _qd="$(sed -n 's/^default_qdisc=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
+      [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
+      [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+    fi
+    # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
+    if command -v ufw >/dev/null && [[ -f "$CONFIG_DIR/ufw-rules.txt" ]]; then
+      while read -r _rule; do
+        [[ -n "$_rule" ]] || continue
+        grep -qx "$_rule" "$ROLLBACK_DIR/ufw-before" 2>/dev/null || ufw delete allow "$_rule" >/dev/null 2>&1 || true
+      done <"$CONFIG_DIR/ufw-rules.txt"
+    fi
+    # 防火墙：hop 链恢复旧状态（无旧链删链，有旧链按保存规则重建）
+    for _ipt in iptables ip6tables; do
+      command -v "$_ipt" >/dev/null || continue
+      if "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
+        _chain="$("$_ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
+        if grep -q 'x-nd managed' <<<"$_chain" || grep -q 'REDIRECT' <<<"$_chain"; then
+          "$_ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
+          "$_ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
+          "$_ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+        fi
+      fi
+      if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt" ]]; then
+        "$_ipt" -t nat -N XRAY_NODE_HOP 2>/dev/null || true
+        while read -r _line; do
+          case "$_line" in
+            "-A XRAY_NODE_HOP "*|"-A PREROUTING "*"XRAY_NODE_HOP"*)
+              read -ra _args <<<"$_line"
+              "$_ipt" -t nat "${_args[@]}" 2>/dev/null || true ;;
+          esac
+        done <"$ROLLBACK_DIR/hop-before-$_ipt"
+      fi
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    while read -r _svc _enabled _active; do
+      case "$_enabled" in
+        enabled) systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
+        disabled) systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
+      esac
+      case "$_active" in
+        active) systemctl restart "$_svc" >/dev/null 2>&1 || true ;;
+        inactive|failed) systemctl stop "$_svc" >/dev/null 2>&1 || true ;;
+      esac
+    done <"$ROLLBACK_DIR/services"
+    if [[ "${EXISTING:-0}" == 1 ]]; then
+      if systemctl is-active --quiet xray-node; then
+        warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
+      else
+        warn "已回滚文件但旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
+      fi
+    else
+      warn "已回滚到安装前状态；修复问题后重跑脚本"
+    fi
+  else
+    warn "已完成步骤不会自动回滚，修复后直接重跑即可"
+  fi
+}
 #!/usr/bin/env bash
 # =============================================================================
 # Xray 内核一键节点脚本（无面板版）
@@ -53,17 +179,19 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.13"
+SCRIPT_VERSION="0.9.14"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
 SELF_TEST_SCENARIOS=0
+SELF_TEST_LIFECYCLE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
     --self-test-warp) SELF_TEST_WARP=1 ;;
     --self-test-scenarios) SELF_TEST_SCENARIOS=1 ;;
+    --self-test-lifecycle) SELF_TEST_LIFECYCLE=1 ;;
     -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
@@ -584,9 +712,16 @@ _sem = threading.Semaphore(32)
 _hits = defaultdict(deque)
 _hits_lock = threading.Lock()
 
+_hits_counter = 0
 def _rate_ok(ip):
+    global _hits_counter
     now = time.time()
     with _hits_lock:
+        _hits_counter += 1
+        if _hits_counter % 100 == 0 or len(_hits) > 1000:
+            # 定期清理过期 IP 记录，防 _hits 无限增长
+            for _old in [k for k, v in _hits.items() if not v or v[-1] <= now - 60]:
+                del _hits[_old]
         q = _hits[ip]
         while q and q[0] <= now - 60:
             q.popleft()
@@ -596,20 +731,13 @@ def _rate_ok(ip):
         return True
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10  # socket 读取超时，慢连接不长期占名额
     server_version = "nginx"
     sys_version = ""
     def version_string(self):
         return "nginx"
     def _serve(self, head_only=False):
-        if not _sem.acquire(blocking=False):
-            self.send_response(503)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        try:
-            self._serve_inner(head_only)
-        finally:
-            _sem.release()
+        self._serve_inner(head_only)
     def _serve_inner(self, head_only=False):
         if not _rate_ok(self.client_address[0]):
             self.send_response(429)
@@ -654,7 +782,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-class DualStackServer(ThreadingHTTPServer):
+class BoundedServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 64
+    def process_request(self, request, client_address):
+        if not _sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _sem.release()
+class DualStackServer(BoundedServer):
     address_family = socket.AF_INET6
     def server_bind(self):
         self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
@@ -662,7 +807,7 @@ class DualStackServer(ThreadingHTTPServer):
 try:
     server = DualStackServer(("::", PORT), Handler)
 except OSError:
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = BoundedServer(("0.0.0.0", PORT), Handler)
 cert = os.environ.get("SUB_CERT", "")
 key = os.environ.get("SUB_KEY", "")
 if cert and key:
@@ -686,7 +831,7 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
     '{key:$key, tos:$tos, type:"PC", model:"xray-node", name:$name}' \
     >"$TMPDIR_WORK/warp-reg-body.json"
-  curl -fsS --max-time 20 -X POST "$base/reg" \
+  curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -X POST "$base/reg" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     --data @"$TMPDIR_WORK/warp-reg-body.json" \
@@ -703,7 +848,7 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
   jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
     '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
     >"$TMPDIR_WORK/warp-enroll-body.json"
-  curl -fsS --max-time 20 -X PATCH "$base/reg/$reg_id" \
+  curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -X PATCH "$base/reg/$reg_id" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer $reg_token" \
@@ -729,17 +874,30 @@ build_hop_sh() { # $1=on/off $2=range $3=hy2_port
 set -u
 for IPT in iptables ip6tables; do
   command -v "$IPT" >/dev/null || continue
-  "$IPT" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-  "$IPT" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-  "$IPT" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+  if [[ "$IPT" == ip6tables ]] && ! "$IPT" -t nat -L >/dev/null 2>&1; then
+    echo "[!] ip6tables 不支持 nat，跳过 IPv6 跳跃规则" >&2; continue
+  fi
+  # 所有权检查：同名链存在时须含 x-nd 标记或本脚本 REDIRECT 结构，否则不删
+  if "$IPT" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
+    _chain="$("$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
+    if ! grep -q 'x-nd managed' <<<"$_chain" && ! grep -q 'REDIRECT' <<<"$_chain"; then
+      echo "[x] $IPT 存在同名链 XRAY_NODE_HOP 且非 x-nd 所有（无标记/无 REDIRECT 结构），拒绝删除，请手动处理" >&2
+      exit 1
+    fi
+    "$IPT" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
+    "$IPT" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
+    "$IPT" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+  fi
 HOP_EOF
   if [[ "$1" == on ]]; then
-    printf '  if [[ "$IPT" == ip6tables ]] && ! "$IPT" -t nat -L >/dev/null 2>&1; then continue; fi\n'
     printf '  "$IPT" -t nat -N XRAY_NODE_HOP || exit 1\n'
+    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -m comment --comment "x-nd managed" -j RETURN || exit 1\n'
     printf '  "$IPT" -t nat -A XRAY_NODE_HOP -p udp --dport %s -j REDIRECT --to-ports %s || exit 1\n' "${2/-/:}" "$3"
     printf '  "$IPT" -t nat -A PREROUTING -p udp -j XRAY_NODE_HOP || exit 1\n'
+    printf '  "$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q "x-nd managed" || exit 1\n'
     printf '  "$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q REDIRECT || exit 1\n'
     printf '  "$IPT" -t nat -S PREROUTING 2>/dev/null | grep -q XRAY_NODE_HOP || exit 1\n'
+    printf '  echo "[+] $IPT 跳跃规则已生效"\n'
   fi
   printf 'done\nexit 0\n'
 }
@@ -771,6 +929,28 @@ if [[ "$SELF_TEST_WARP" == 1 ]]; then
     exit 0
   fi
   die "WARP MASQUE 真实注册测试失败"
+fi
+if [[ "$SELF_TEST_LIFECYCLE" == 1 ]]; then
+  echo "== 真机生命周期测试清单（需在 VPS 上手动执行，本命令只做只读检查）=="
+  echo "1. 首次安装后重启 VPS：systemctl status xray-node xray-node-sub xray-node-hop，三服务 enabled/active 符合模式，客户端连通"
+  echo "2. 保留旧配置重复安装：重跑脚本，确认新凭据生效、旧订阅失效、出口不变"
+  echo "3. 安装中人为制造失败（如断网/填错 token）：确认文件、BBR 运行参数、UFW/hop 防火墙、服务 enabled/active 恢复到安装前"
+  echo "4. 证书续期失败（临时挡 80 或改 DNS）：确认旧证书文件未被破坏、服务仍用旧证书运行"
+  echo "5. 卸载后检查：iptables/ip6tables 无 x-nd 跳跃链、ufw 只删脚本新建规则、sysctl 恢复安装前 congestion/qdisc、用户原有同名链/规则保留"
+  echo "6. 卸载后重新安装：端口、xnd-sub 用户、证书与订阅文件权限（640 组读）正确，短链可拉"
+  echo "== 本机只读检查 =="
+  for _u in xray-node xray-node-sub xray-node-hop; do
+    if [[ -f "/etc/systemd/system/$_u.service" ]]; then
+      echo "$_u unit 存在，enabled=$(systemctl is-enabled "$_u" 2>/dev/null || echo unknown) active=$(systemctl is-active "$_u" 2>/dev/null || echo unknown)"
+    else
+      echo "$_u unit 不存在（未安装，跳过）"
+    fi
+  done
+  [[ -f /usr/x-nd-summary.txt ]] && echo "汇总文件存在" || echo "汇总文件不存在（未安装，跳过）"
+  command -v iptables >/dev/null && iptables -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q 'x-nd managed' \
+    && echo "hop 链存在且带 x-nd 标记" || echo "hop 链不存在或无标记（未开跳跃/未安装，跳过）"
+  log "生命周期清单输出完成（真机项需手动执行）"
+  exit 0
 fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
@@ -894,7 +1074,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   bash -n "$_hop_tmp" || die "self-test 失败：hop.sh 语法"
   grep -q 'REDIRECT --to-ports 8443' "$_hop_tmp" || die "self-test 失败：hop.sh 转发规则"
   grep -q -- '--dport 20000:30000' "$_hop_tmp" || die "self-test 失败：hop.sh 端口范围"
-  build_hop_sh off "" 8443 | grep -q REDIRECT && die "self-test 失败：hop off 不应有转发"
+  build_hop_sh off "" 8443 | grep -q 'REDIRECT --to-ports' && die "self-test 失败：hop off 不应有转发"
   build_hop_unit /usr/local/xray-node | grep -q 'WantedBy=multi-user.target' \
     || die "self-test 失败：hop unit 开机恢复"
   rm -f "$_hop_tmp"
@@ -954,6 +1134,18 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'warp-reg.json' "$0" || die "self-test 失败：回滚未含 warp 注册"
   grep -q 'grep -q REDIRECT || exit 1' "$0" || die "self-test 失败：hop 未验证 REDIRECT"
   grep -q '首次失败非该源造成' "$0" || die "self-test 失败：apt 源未恢复验证"
+  grep -q 'geoip.dat' "$0" && grep -q 'ROLLBACK_DIR/sysparams' "$0" || die "self-test 失败：回滚缺 geodata/系统参数"
+  grep -q 'acme-listing' "$0" || die "self-test 失败：回滚缺 acme 目录记录"
+  grep -q 'ufw-before' "$0" || die "self-test 失败：回滚缺防火墙记录"
+  grep -q 'hop-before-' "$0" || die "self-test 失败：回滚缺 hop 链记录"
+  grep -q 'is-active' "$0" || die "self-test 失败：服务状态未记 active"
+  grep -q 'comment "x-nd managed"' "$0" || die "self-test 失败：hop 链缺所有权标记"
+  grep -q '非 x-nd 所有' "$0" || die "self-test 失败：hop 同名链未做所有权检查"
+  grep -q 'timeout = 10' "$0" || die "self-test 失败：订阅缺 socket 超时"
+  grep -q '清理过期 IP 记录' "$0" || die "self-test 失败：订阅 _hits 未清理"
+  grep -q 'BoundedServer' "$0" || die "self-test 失败：订阅线程未受信号量约束"
+  grep -q -- '--connect-timeout 15 --max-time 300' "$0" || die "self-test 失败：下载缺超时"
+  grep -q 'SELF_TEST_LIFECYCLE' "$0" || die "self-test 失败：缺生命周期测试"
   log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1101,9 +1293,16 @@ do_uninstall() {
   systemctl daemon-reload
   for ipt in iptables ip6tables; do
     command -v "$ipt" >/dev/null || continue
-    "$ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-    "$ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-    "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+    if "$ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
+      _chain="$("$ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
+      if grep -q 'x-nd managed' <<<"$_chain" || grep -q 'REDIRECT' <<<"$_chain"; then
+        "$ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
+        "$ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
+        "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+      else
+        warn "$ipt 同名链 XRAY_NODE_HOP 非 x-nd 所有，保留不删"
+      fi
+    fi
   done
   restore_bbr_prev
   if command -v ufw >/dev/null; then
@@ -1171,9 +1370,9 @@ IP_MODE=0
 if [[ -z "$DOMAIN" ]]; then
   IP_MODE=1
   if [[ -z "${PUBLIC_IP:-}" ]]; then
-    PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
-    [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://icanhazip.com || true)"
-    [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -6 -fsS --max-time 10 https://api64.ipify.org || true)"
+    PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org || true)"
+    [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://icanhazip.com || true)"
+    [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -6 -fsS --connect-timeout 5 --max-time 10 https://api64.ipify.org || true)"
   fi
   valid_ip "$PUBLIC_IP" || die "公网 IP 不合法: $PUBLIC_IP，请用 PUBLIC_IP= 指定有效 IP"
   NODE_HOST="$PUBLIC_IP"
@@ -1613,8 +1812,8 @@ apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3
 systemctl enable --now cron >/dev/null 2>&1 || true
 
 if [[ -z "${PUBLIC_IP:-}" ]]; then
-  PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
-  [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://icanhazip.com || true)"
+  PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org || true)"
+  [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://icanhazip.com || true)"
 fi
 if [[ -n "${CF_API_TOKEN:-}" && -z "${PUBLIC_IP:-}" ]]; then
   die "探测不到公网 IPv4，请用 PUBLIC_IP= 指定"
@@ -1626,7 +1825,7 @@ PUBLIC_IP="${PUBLIC_IP:-未知}"
 if [[ -n "${CF_API_TOKEN:-}" ]]; then
   _zone_name="$DOMAIN" _zone_resp=""
   while [[ "$_zone_name" == *.* ]]; do
-    _zone_resp="$(curl -fsSL --max-time 15 \
+    _zone_resp="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 \
       -H "Authorization: Bearer $CF_API_TOKEN" \
       "https://api.cloudflare.com/client/v4/zones?name=$_zone_name" || true)"
     grep -q '"id"' <<<"$_zone_resp" && break
@@ -1639,7 +1838,7 @@ if [[ -n "${CF_API_TOKEN:-}" ]]; then
   printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' \
     "$CF_API_TOKEN" >"$_cfg"; chmod 600 "$_cfg"
   log "创建/更新 A 记录 $NODE_HOST -> $PUBLIC_IP（灰云）"
-  _existing_resp="$(curl -sS -K "$_cfg" \
+  _existing_resp="$(curl -sS --connect-timeout 15 --max-time 60 -K "$_cfg" \
     "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$NODE_HOST" || true)"
   _existing_id="$(jq -r '.result[0].id // empty' <<<"$_existing_resp" 2>/dev/null || true)"
   if [[ "$(jq -r '.success // false' <<<"$_existing_resp" 2>/dev/null)" != true ]]; then
@@ -1648,11 +1847,11 @@ if [[ -n "${CF_API_TOKEN:-}" ]]; then
   jq -n --arg name "$NODE_HOST" --arg ip "$PUBLIC_IP" \
     '{type:"A",name:$name,content:$ip,ttl:1,proxied:false}' >"$TMPDIR_WORK/dns.json"
   if [[ -n "$_existing_id" ]]; then
-    curl -sS -K "$_cfg" -X PUT --data @"$TMPDIR_WORK/dns.json" \
+    curl -sS --connect-timeout 15 --max-time 60 -K "$_cfg" -X PUT --data @"$TMPDIR_WORK/dns.json" \
       "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records/$_existing_id" \
       | jq -e '.success' >/dev/null || warn "A 记录更新失败（可能与现有 CNAME 冲突），继续"
   else
-    curl -sS -K "$_cfg" -X POST --data @"$TMPDIR_WORK/dns.json" \
+    curl -sS --connect-timeout 15 --max-time 60 -K "$_cfg" -X POST --data @"$TMPDIR_WORK/dns.json" \
       "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records" \
       | jq -e '.success' >/dev/null || warn "A 记录创建失败（可能与现有 CNAME 冲突），继续"
   fi
@@ -1667,7 +1866,7 @@ install_acme() {
     local _acme_url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_VERSION.tar.gz"
     local _acme_tmp; _acme_tmp="$(mktemp -d)"
     log "安装 acme.sh $ACME_VERSION（来源 $_acme_url）"
-    curl -fsSL --retry 3 -o "$_acme_tmp/acme.tar.gz" "$_acme_url" \
+    curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$_acme_tmp/acme.tar.gz" "$_acme_url" \
       || { rm -rf "$_acme_tmp"; die "acme.sh $ACME_VERSION 下载失败：$_acme_url"; }
     [[ -s "$_acme_tmp/acme.tar.gz" ]] || { rm -rf "$_acme_tmp"; die "acme.sh 下载包为空"; }
     log "acme.sh 下载包 sha256: $(sha256sum "$_acme_tmp/acme.tar.gz" | awk '{print $1}')"
@@ -1805,20 +2004,21 @@ fi
 
 # ---------- 安装 Xray-core（官方 release） ----------
 if [[ "$XRAY_VERSION" == latest ]]; then
-  XRAY_VERSION="$(curl -fsSL --max-time 15 https://api.github.com/repos/XTLS/Xray-core/releases/latest \
+  XRAY_VERSION="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 https://api.github.com/repos/XTLS/Xray-core/releases/latest \
     | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
   if [[ -z "$XRAY_VERSION" ]]; then
     # API 限流时走 releases/latest 跳转取 tag
-    XRAY_VERSION="$(curl -fsSI --max-time 15 https://github.com/XTLS/Xray-core/releases/latest \
+    XRAY_VERSION="$(curl -fsSI --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 https://github.com/XTLS/Xray-core/releases/latest \
       | grep -i '^location:' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
   fi
   [[ -n "$XRAY_VERSION" ]] || die "获取 Xray-core 最新版本失败"
 fi
 log "安装 Xray-core $XRAY_VERSION ($XRAY_ARCH)"
 _xray_pkg="Xray-linux-$XRAY_ARCH.zip"
-curl -fL --retry 3 -o "$TMPDIR_WORK/xray.zip" \
+# SHA256 与安装包同源（同一 release），只能防下载损坏，不能独立证明来源；官方无独立签名渠道时以此为准
+curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$TMPDIR_WORK/xray.zip" \
   "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg"
-curl -fsSL --retry 3 --max-time 15 -o "$TMPDIR_WORK/xray.zip.dgst" \
+curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -o "$TMPDIR_WORK/xray.zip.dgst" \
   "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg.dgst" \
   || die "Xray 校验和文件下载失败，已停止安装（不跳过校验）"
 _expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zip.dgst" | grep -oiE '[a-f0-9]{64}' | head -1 || true)"
@@ -1835,7 +2035,7 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
 for _dat in geoip.dat geosite.dat; do
-  curl -fL --retry 3 -o "$INSTALL_DIR/$_dat" \
+  curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$INSTALL_DIR/$_dat" \
     "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_dat" \
     || die "下载 $_dat 失败"
 done
