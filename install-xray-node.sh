@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.1"
+SCRIPT_VERSION="0.9.2"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -987,7 +987,9 @@ if [[ "$SUB_MODE" == on ]]; then
 fi
 XRAY_VERSION="${XRAY_VERSION:-latest}"
 NEED_CERT=0
-[[ "$NEED_HY2" == 1 || "$SUB_MODE" == on ]] && NEED_CERT=1
+if [[ "$NEED_HY2" == 1 ]] || [[ "$SUB_MODE" == on && "$IP_MODE" == 0 ]]; then
+  NEED_CERT=1
+fi
 if [[ "$NEED_CERT" == 1 && "$IP_MODE" == 0 ]]; then
   prompt ACME_EMAIL "acme.sh 邮箱" "admin@$DOMAIN"
 elif [[ "$NEED_CERT" == 1 ]]; then
@@ -1181,7 +1183,7 @@ install_acme() {
 }
 CERT_OK=0
 if [[ "$NEED_CERT" == 0 ]]; then
-  log "单 XHTTP+REALITY 且不开短链，不需要证书，跳过签发"
+  log "当前模式无需签发 TLS 证书，跳过"
 elif [[ "$IP_MODE" == 1 ]]; then
   _ip_cert_ok=0
   log "申请 Lets Encrypt IP 证书（$PUBLIC_IP，shortlived 约 6 天，80 端口验证）"
@@ -1240,7 +1242,7 @@ else
   || die "证书安装失败"
   CERT_OK=1
 fi
-if [[ -f "$CERT_DIR/key.pem" ]]; then
+if [[ "$NEED_CERT" == 1 && -f "$CERT_DIR/key.pem" ]]; then
   chmod 600 "$CERT_DIR/key.pem"
   chmod 644 "$CERT_DIR/fullchain.pem"
 fi
