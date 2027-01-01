@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.16"
+SCRIPT_VERSION="0.9.17"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -582,6 +582,7 @@ ROUTES = {
 
 MAX_BODY = 5 * 1024 * 1024
 RATE_LIMIT = 60
+MAX_RATE_CLIENTS = 4096
 _sem = threading.Semaphore(32)
 _hits = defaultdict(deque)
 _hits_lock = threading.Lock()
@@ -589,13 +590,18 @@ _hits_lock = threading.Lock()
 _hits_counter = 0
 def _rate_ok(ip):
     global _hits_counter
-    now = time.time()
+    now = time.monotonic()
     with _hits_lock:
         _hits_counter += 1
         if _hits_counter % 100 == 0 or len(_hits) > 1000:
             # 定期清理过期 IP 记录，防 _hits 无限增长
             for _old in [k for k, v in _hits.items() if not v or v[-1] <= now - 60]:
                 del _hits[_old]
+        if ip not in _hits and len(_hits) >= MAX_RATE_CLIENTS:
+            for _old in [k for k, v in _hits.items() if not v or v[-1] <= now - 60]:
+                del _hits[_old]
+            if len(_hits) >= MAX_RATE_CLIENTS:
+                return False  # 记录已满，拒绝新 IP（429），防内存无上限增长
         q = _hits[ip]
         while q and q[0] <= now - 60:
             q.popleft()
@@ -754,11 +760,11 @@ for IPT in iptables ip6tables; do
   if [[ "$IPT" == ip6tables ]] && ! "$IPT" -t nat -L >/dev/null 2>&1; then
     echo "[!] ip6tables 不支持 nat，跳过 IPv6 跳跃规则" >&2; continue
   fi
-  # 所有权检查：同名链存在时须含 x-nd 标记或本脚本 REDIRECT 结构，否则不删
+  # 所有权检查：同名链存在时须含精确 x-nd 标记，否则不删（任意 REDIRECT 不算归属）
   if "$IPT" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
     _chain="$("$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
-    if ! grep -q 'x-nd managed' <<<"$_chain" && ! grep -q 'REDIRECT' <<<"$_chain"; then
-      echo "[x] $IPT 存在同名链 XRAY_NODE_HOP 且非 x-nd 所有（无标记/无 REDIRECT 结构），拒绝删除，请手动处理" >&2
+    if ! grep -q 'x-nd managed' <<<"$_chain"; then
+      echo "[x] $IPT 存在同名链 XRAY_NODE_HOP 且非 x-nd 所有（无精确标记），拒绝删除，请手动处理" >&2
       exit 1
     fi
     "$IPT" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
@@ -768,8 +774,9 @@ for IPT in iptables ip6tables; do
 HOP_EOF
   if [[ "$1" == on ]]; then
     printf '  "$IPT" -t nat -N XRAY_NODE_HOP || exit 1\n'
-    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -m comment --comment "x-nd managed" -j RETURN || exit 1\n'
     printf '  "$IPT" -t nat -A XRAY_NODE_HOP -p udp --dport %s -j REDIRECT --to-ports %s || exit 1\n' "${2/-/:}" "$3"
+    # 标记放链尾且无 -j 目标（计数规则不终止），绝不能加 RETURN 目标截断 REDIRECT
+    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -m comment --comment "x-nd managed" || exit 1\n'
     printf '  "$IPT" -t nat -A PREROUTING -p udp -j XRAY_NODE_HOP || exit 1\n'
     printf '  "$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q "x-nd managed" || exit 1\n'
     printf '  "$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q REDIRECT || exit 1\n'
@@ -835,7 +842,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   _sc_run() { # $1=说明 $2=期望子串 $3...=env
     local _desc="$1" _expect="$2"; shift 2
     local _out
-    _out="$(env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')" || true
+    _out="$(timeout 12s env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')" || true
     if grep -qF "$_expect" <<<"$_out"; then
       log "场景通过：$_desc"
     else
@@ -866,6 +873,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   for _i in $(seq 1 65); do _last="$(_code /sctestpath)"; done
   [[ "$_last" == 429 ]] && log "场景通过：订阅限速 429" || { warn "场景失败：订阅限速（末次 $_last）"; _sc_fail=1; }
   kill "$_sc_pid" 2>/dev/null || true
+  wait "$_sc_pid" 2>/dev/null || true
   rm -rf "$_sc_tmp"
   echo "需真机验证：首次/重复安装、卸载后重装、证书续期失败回退、降权用户读证书（dry-run 与本地实测不改系统）"
   [[ "$_sc_fail" == 0 ]] || die "场景测试有失败项"
@@ -1023,6 +1031,10 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'hop-before-' "$0" || die "self-test 失败：回滚缺 hop 链记录"
   grep -q 'is-active' "$0" || die "self-test 失败：服务状态未记 active"
   grep -q 'comment "x-nd managed"' "$0" || die "self-test 失败：hop 链缺所有权标记"
+  grep -q 'comment "x-nd managed" -j RET''URN' "$0" && die "self-test 失败：hop 标记规则 -j RETURN 会截断 REDIRECT"
+  grep -q 'MAX_RATE_CLIENTS = 4096' "$0" || die "self-test 失败：订阅限流缺 4096 上限"
+  grep -q '_rb_add "/root/.acme.sh"' "$0" || die "self-test 失败：acme 回滚未整目录快照"
+  grep -q 'ufw-new-rules' "$0" || die "self-test 失败：ufw 回滚未先保存本次清单"
   grep -q '非 x-nd 所有' "$0" || die "self-test 失败：hop 同名链未做所有权检查"
   grep -q 'timeout = 10' "$0" || die "self-test 失败：订阅缺 socket 超时"
   grep -q '清理过期 IP 记录' "$0" || die "self-test 失败：订阅 _hits 未清理"
@@ -1178,7 +1190,7 @@ do_uninstall() {
     command -v "$ipt" >/dev/null || continue
     if "$ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
       _chain="$("$ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
-      if grep -q 'x-nd managed' <<<"$_chain" || grep -q 'REDIRECT' <<<"$_chain"; then
+      if grep -q 'x-nd managed' <<<"$_chain"; then
         "$ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
         "$ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
         "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
@@ -1608,7 +1620,7 @@ _rb_idx=0
 _rb_add() { # $1=路径（文件或目录）
   _rb_idx=$((_rb_idx+1))
   if [[ -e "$1" ]]; then
-    cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || true
+    cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || return 1
     echo "1|$(stat -c %a "$1" 2>/dev/null || echo 644)|$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
   else
     echo "0||$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
@@ -1626,14 +1638,8 @@ for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" 
           /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
   _rb_add "$_f"
 done
-# acme.sh 本节点证书目录（域名/IP 两种命名）；都解析不到时记录整目录清单备查
-_acme_found=0
-for _d in "/root/.acme.sh/$NODE_HOST" "/root/.acme.sh/${NODE_HOST}_ecc"; do
-  if [[ -d "$_d" ]]; then _rb_add "$_d"; _acme_found=1; fi
-done
-if [[ "$_acme_found" == 0 && -d /root/.acme.sh ]]; then
-  find /root/.acme.sh -maxdepth 2 >"$ROLLBACK_DIR/acme-listing.txt" 2>/dev/null || true
-fi
+# acme.sh 整目录快照（账户/全局状态/证书全含）；备份失败停安装，不只记清单
+_rb_add "/root/.acme.sh" || die "acme.sh 状态快照备份失败，已停止安装（不继续以免失败无法回滚）"
 : >"$ROLLBACK_DIR/services"
 for _svc in xray-node xray-node-sub xray-node-hop; do
   echo "$_svc $(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found) $(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >>"$ROLLBACK_DIR/services"
@@ -1660,7 +1666,7 @@ _rb_safe_path() { # 回滚删除白名单：非空且只允许脚本自有范围
   case "$1" in
     "$CONFIG_DIR"/*|"$CERT_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
     /etc/systemd/system/xray-node*.service|/etc/sysctl.d/99-xray-node-bbr.conf) return 0 ;;
-    /usr/x-nd-*|/root/.acme.sh/"$NODE_HOST"|/root/.acme.sh/"${NODE_HOST}_ecc") return 0 ;;
+    /usr/x-nd-*|/root/.acme.sh|/root/.acme.sh/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1672,6 +1678,8 @@ on_install_error() {
   warn "脚本在第 $1 行出错，已停止"
   if [[ -f "$ROLLBACK_DIR/manifest" ]]; then
     warn "回滚到安装前状态快照（文件/服务/系统参数/防火墙）"
+    # 先保存本次 ufw 新建清单（manifest 恢复会覆盖/删除 ufw-rules.txt，之后就读不到了）
+    [[ -f "$CONFIG_DIR/ufw-rules.txt" ]] && cp -f "$CONFIG_DIR/ufw-rules.txt" "$ROLLBACK_DIR/ufw-new-rules" 2>/dev/null || : >"$ROLLBACK_DIR/ufw-new-rules"
     while IFS='|' read -r _ex _mode _idx _orig; do
       if [[ "$_ex" == 1 ]]; then
         _rb_safe_path "$_orig" || { warn "回滚跳过白名单外路径: ${_orig:-<空>}"; continue; }; mkdir -p "$(dirname "$_orig")" && _rb_remove "$_orig" && cp -a "$ROLLBACK_DIR/$_idx" "$_orig" && chmod "$_mode" "$_orig" || true
@@ -1687,18 +1695,18 @@ on_install_error() {
       [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
     fi
     # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
-    if command -v ufw >/dev/null && [[ -f "$CONFIG_DIR/ufw-rules.txt" ]]; then
+    if command -v ufw >/dev/null && [[ -f "$ROLLBACK_DIR/ufw-new-rules" ]]; then
       while read -r _rule; do
         [[ -n "$_rule" ]] || continue
         grep -qx "$_rule" "$ROLLBACK_DIR/ufw-before" 2>/dev/null || ufw delete allow "$_rule" >/dev/null 2>&1 || true
-      done <"$CONFIG_DIR/ufw-rules.txt"
+      done <"$ROLLBACK_DIR/ufw-new-rules"
     fi
     # 防火墙：hop 链恢复旧状态（无旧链删链，有旧链按保存规则重建）
     for _ipt in iptables ip6tables; do
       command -v "$_ipt" >/dev/null || continue
       if "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
         _chain="$("$_ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
-        if grep -q 'x-nd managed' <<<"$_chain" || grep -q 'REDIRECT' <<<"$_chain"; then
+        if grep -q 'x-nd managed' <<<"$_chain"; then
           "$_ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
           "$_ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
           "$_ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
@@ -1713,8 +1721,12 @@ on_install_error() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     while read -r _svc _enabled _active; do
       case "$_enabled" in
-        enabled) systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
-        disabled) systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
+        enabled) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
+        disabled) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
+        masked) systemctl mask "$_svc" >/dev/null 2>&1 || true ;;
+        enabled-runtime) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl enable --runtime "$_svc" >/dev/null 2>&1 || true ;;
+        linked|linked-runtime) systemctl unmask "$_svc" >/dev/null 2>&1 || true ;;
+        not-found|*) systemctl disable "$_svc" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/multi-user.target.wants/$_svc.service" "/etc/systemd/system/$_svc.service" ;;
       esac
       case "$_active" in
         active) systemctl restart "$_svc" >/dev/null 2>&1 || true ;;
@@ -1995,9 +2007,11 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
 for _dat in geoip.dat geosite.dat; do
-  curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$INSTALL_DIR/$_dat" \
+  curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$TMPDIR_WORK/$_dat" \
     "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_dat" \
     || die "下载 $_dat 失败"
+  [[ -s "$TMPDIR_WORK/$_dat" ]] || die "下载 $_dat 为空文件，已停止（不覆盖现有 Geodata）"
+  mv -f "$TMPDIR_WORK/$_dat" "$INSTALL_DIR/$_dat"
 done
 
 # ---------- 生成凭据 ----------
