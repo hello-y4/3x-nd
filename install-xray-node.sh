@@ -53,15 +53,17 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.11"
+SCRIPT_VERSION="0.9.12"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
+SELF_TEST_SCENARIOS=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
     --self-test-warp) SELF_TEST_WARP=1 ;;
+    --self-test-scenarios) SELF_TEST_SCENARIOS=1 ;;
     -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
@@ -110,6 +112,25 @@ CONFIG_DIR="/etc/xray-node"
 CERT_DIR="$CONFIG_DIR/cert"
 SUMMARY="/usr/x-nd-summary.txt"
 CLASH_FILE="/usr/x-nd-clash.yaml"
+ACME_VERSION="${ACME_VERSION:-3.1.8}"  # acme.sh 固定版本（官方 archive，无官方 sha256 文件，下载后记录实际哈希）
+SUB_USER="xnd-sub"
+ensure_sub_user() { # 订阅服务专用低权限系统用户（卸载保留，避免 uid 复用风险）
+  id "$SUB_USER" >/dev/null 2>&1 && return 0
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$SUB_USER" 2>/dev/null \
+    || useradd --system --no-create-home --shell /bin/false "$SUB_USER" \
+    || die "创建订阅服务用户 $SUB_USER 失败"
+}
+apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary/config 仍 600 root
+  ensure_sub_user
+  chgrp "$SUB_USER" "$CONFIG_DIR" "$CERT_DIR" 2>/dev/null || true
+  chmod 750 "$CONFIG_DIR" "$CERT_DIR" 2>/dev/null || true
+  local _f
+  for _f in "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env" "$CERT_DIR/key.pem"; do
+    [[ -f "$_f" ]] && { chgrp "$SUB_USER" "$_f"; chmod 640 "$_f"; }
+  done
+  [[ -f "$CERT_DIR/fullchain.pem" ]] && chmod 644 "$CERT_DIR/fullchain.pem"
+  return 0
+}
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
 build_routing_rules() { # $1=出口标签 warp-masque|direct
@@ -748,6 +769,49 @@ if [[ "$SELF_TEST_WARP" == 1 ]]; then
   fi
   die "WARP MASQUE 真实注册测试失败"
 fi
+if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
+  command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
+  _sc_fail=0
+  _sc_run() { # $1=说明 $2=期望子串 $3...=env
+    local _desc="$1" _expect="$2"; shift 2
+    local _out
+    _out="$(env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')" || true
+    if grep -qF "$_expect" <<<"$_out"; then
+      log "场景通过：$_desc"
+    else
+      warn "场景失败：$_desc（计划缺「$_expect」）"; _sc_fail=1
+    fi
+  }
+  _sc_run "双节点+域名+短链+warp" "warp-masque" DOMAIN=node.example.com NODE_MODE=both SUB_MODE=on WARP_MODE=warp-masque
+  _sc_run "双节点+IP+短链+direct" "VPS 直连" PUBLIC_IP=203.0.113.10 NODE_MODE=both SUB_MODE=on WARP_MODE=direct
+  _sc_run "单XHTTP+域名+关短链" "不开启短链" DOMAIN=node.example.com NODE_MODE=xhttp SUB_MODE=off WARP_MODE=direct
+  _sc_run "单Hy2+域名+短链" "Hysteria2" DOMAIN=node.example.com NODE_MODE=hy2 SUB_MODE=on WARP_MODE=warp-masque
+  _sc_run "单XHTTP+IP+短链" "LE IP 证书" PUBLIC_IP=203.0.113.10 NODE_MODE=xhttp SUB_MODE=on WARP_MODE=direct
+  _sc_run "端口变更计划" "TCP 8443" DOMAIN=node.example.com NODE_MODE=xhttp XHTTP_PORT=8443 SUB_MODE=off WARP_MODE=direct
+  _sc_run "订阅端口变更计划" "短链服务 TCP 18080" DOMAIN=node.example.com NODE_MODE=both SUB_MODE=on SUB_PORT=18080 WARP_MODE=direct
+  _sc_run "双节点+域名+关短链+warp" "不开启短链" DOMAIN=node.example.com NODE_MODE=both SUB_MODE=off WARP_MODE=warp-masque
+  # 订阅服务本地实测：随机端口起服务，200/404/429
+  _sc_tmp="$(mktemp -d)"
+  echo "hello-sub" >"$_sc_tmp/sub.txt"; echo "clash: {}" >"$_sc_tmp/clash.yaml"
+  build_sub_server_py >"$_sc_tmp/sub-server.py"
+  _sc_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  SUB_PORT="$_sc_port" SUB_PATH=sctestpath CLASH_SUB_PATH=sctestpath-clash \
+    SUB_FILE="$_sc_tmp/sub.txt" CLASH_SERVE_FILE="$_sc_tmp/clash.yaml" SUB_CERT="" SUB_KEY="" \
+    python3 "$_sc_tmp/sub-server.py" & _sc_pid=$!
+  sleep 1
+  _code() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$_sc_port$1"; }
+  [[ "$(_code /sctestpath)" == 200 ]] && log "场景通过：订阅 200" || { warn "场景失败：订阅 200"; _sc_fail=1; }
+  [[ "$(_code /nope)" == 404 ]] && log "场景通过：订阅 404" || { warn "场景失败：订阅 404"; _sc_fail=1; }
+  _last=""
+  for _i in $(seq 1 65); do _last="$(_code /sctestpath)"; done
+  [[ "$_last" == 429 ]] && log "场景通过：订阅限速 429" || { warn "场景失败：订阅限速（末次 $_last）"; _sc_fail=1; }
+  kill "$_sc_pid" 2>/dev/null || true
+  rm -rf "$_sc_tmp"
+  echo "需真机验证：首次/重复安装、卸载后重装、证书续期失败回退、降权用户读证书（dry-run 与本地实测不改系统）"
+  [[ "$_sc_fail" == 0 ]] || die "场景测试有失败项"
+  log "场景测试全部通过"
+  exit 0
+fi
 if [[ "$SELF_TEST" == 1 ]]; then
   command -v jq >/dev/null || die "self-test 需要 jq"
   CLIENT_UUID="00000000-0000-4000-8000-000000000000"
@@ -877,6 +941,10 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'ipaddress' "$0" || die "self-test 失败：PUBLIC_IP 未用 ipaddress 验证"
   grep -q 'valid_domain' "$0" || die "self-test 失败：SNI/DEST 未校验域名"
   grep -q 'cloudflared.list.bak-xnd' "$0" || die "self-test 失败：apt 源未备份禁用"
+  grep -q 'ensure_sub_user' "$0" || die "self-test 失败：缺订阅降权用户"
+  grep -q 'User=xnd-sub' "$0" || die "self-test 失败：订阅 unit 未降权"
+  grep -q 'ACME_VERSION=' "$0" || die "self-test 失败：acme.sh 未固定版本"
+  if grep -q 'get.acme[.]sh' "$0"; then die "self-test 失败：仍在 curl|sh 装 acme"; fi
   log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1005,7 +1073,7 @@ SYSCTL_EOF
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
   echo "将删除：服务 xray-node / xray-node-sub / xray-node-hop、/usr/local/xray-node、/etc/xray-node、汇总与 Clash 配置、BBR 配置、跳跃规则"
-  echo "保留：acme.sh 证书"
+  echo "保留：acme.sh 证书、订阅系统用户 xnd-sub（避免 uid 复用，不删）"
   local ans=""
   read -r -p "输入 yes 确认删除: " ans || true
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
@@ -1541,11 +1609,28 @@ mkdir -p "$CERT_DIR"
 HY2_INSECURE=0
 install_acme() {
   if [[ ! -x /root/.acme.sh/acme.sh ]]; then
+    # 固定版本 + 官方来源，不再 curl|sh 拉最新；官方无 .sha256 文件，记录下载包实际哈希备查
+    local _acme_url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_VERSION.tar.gz"
+    local _acme_tmp; _acme_tmp="$(mktemp -d)"
+    log "安装 acme.sh $ACME_VERSION（来源 $_acme_url）"
+    curl -fsSL --retry 3 -o "$_acme_tmp/acme.tar.gz" "$_acme_url" \
+      || { rm -rf "$_acme_tmp"; die "acme.sh $ACME_VERSION 下载失败：$_acme_url"; }
+    [[ -s "$_acme_tmp/acme.tar.gz" ]] || { rm -rf "$_acme_tmp"; die "acme.sh 下载包为空"; }
+    log "acme.sh 下载包 sha256: $(sha256sum "$_acme_tmp/acme.tar.gz" | awk '{print $1}')"
+    tar -tzf "$_acme_tmp/acme.tar.gz" | grep -q "acme.sh-$ACME_VERSION/acme.sh" \
+      || { rm -rf "$_acme_tmp"; die "acme.sh 下载包结构异常（缺 acme.sh-$ACME_VERSION/acme.sh）"; }
+    tar -xzf "$_acme_tmp/acme.tar.gz" -C "$_acme_tmp" \
+      || { rm -rf "$_acme_tmp"; die "acme.sh 解压失败"; }
+    grep -q "VER=$ACME_VERSION" "$_acme_tmp/acme.sh-$ACME_VERSION/acme.sh" \
+      || { rm -rf "$_acme_tmp"; die "acme.sh 版本校验失败（期望 $ACME_VERSION）"; }
     if [[ -n "${ACME_EMAIL:-}" ]]; then
-      curl -fsSL https://get.acme.sh | sh -s "email=$ACME_EMAIL"
+      (cd "$_acme_tmp/acme.sh-$ACME_VERSION" && ./acme.sh --install -m "$ACME_EMAIL") \
+        || { rm -rf "$_acme_tmp"; die "acme.sh 安装失败"; }
     else
-      curl -fsSL https://get.acme.sh | sh
+      (cd "$_acme_tmp/acme.sh-$ACME_VERSION" && ./acme.sh --install) \
+        || { rm -rf "$_acme_tmp"; die "acme.sh 安装失败"; }
     fi
+    rm -rf "$_acme_tmp"
   fi
   /root/.acme.sh/acme.sh --install-cronjob >/dev/null 2>&1 || true
   # 清掉旧版本存下的 admin@IP 无效邮箱（LE invalidContact），否则不填邮箱也会带上
@@ -1594,7 +1679,7 @@ elif [[ "$IP_MODE" == 1 ]]; then
       /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
         --key-file "$CERT_DIR/key.pem" \
         --fullchain-file "$CERT_DIR/fullchain.pem" \
-        --reloadcmd "systemctl restart xray-node xray-node-sub || true" && _ip_cert_ok=1 && CERT_OK=1
+        --reloadcmd "chgrp xnd-sub /etc/xray-node/cert/key.pem 2>/dev/null; chmod 640 /etc/xray-node/cert/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" && _ip_cert_ok=1 && CERT_OK=1
     fi
   fi
   if [[ "$_ip_cert_ok" == 1 ]]; then
@@ -1635,17 +1720,17 @@ else
   /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "systemctl restart xray-node xray-node-sub || true" \
+    --reloadcmd "chgrp xnd-sub /etc/xray-node/cert/key.pem 2>/dev/null; chmod 640 /etc/xray-node/cert/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
   || /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" --ecc \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "systemctl restart xray-node xray-node-sub || true" \
+    --reloadcmd "chgrp xnd-sub /etc/xray-node/cert/key.pem 2>/dev/null; chmod 640 /etc/xray-node/cert/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
   || die "证书安装失败"
   CERT_OK=1
 fi
 if [[ "$NEED_CERT" == 1 && -f "$CERT_DIR/key.pem" ]]; then
-  chmod 600 "$CERT_DIR/key.pem"
-  chmod 644 "$CERT_DIR/fullchain.pem"
+  # key 组读（xnd-sub 订阅服务降权后仍可读 HTTPS 证书；xray 主服务 root 不受影响）
+  apply_sub_perms
 fi
 
 # ---------- BBR ----------
@@ -1861,7 +1946,7 @@ SUB_V2RAYN_URL=""; SUB_CLASH_URL=""; SUB_SUMMARY=""
 if [[ "$SUB_MODE" == on ]]; then
   printf '%s' "$LINKS_BLOCK" | base64 -w0 >"$CONFIG_DIR/sub.txt"
   cp "$CLASH_FILE" "$CONFIG_DIR/clash.yaml"
-  chmod 600 "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
+  apply_sub_perms
   build_sub_server_py >"$INSTALL_DIR/sub-server.py"
   chmod 755 "$INSTALL_DIR/sub-server.py"
   # 有真证书才走 HTTPS（自签证书客户端会拒，退回 HTTP）
@@ -1882,7 +1967,7 @@ CLASH_SERVE_FILE=$CONFIG_DIR/clash.yaml
 SUB_CERT=$_sub_cert
 SUB_KEY=$_sub_key
 EOF
-  chmod 600 "$CONFIG_DIR/sub.env"
+  apply_sub_perms
   cat >/etc/systemd/system/xray-node-sub.service <<EOF
 [Unit]
 Description=Xray Node Subscription Short Links
@@ -1890,7 +1975,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
+User=xnd-sub
+Group=xnd-sub
 EnvironmentFile=$CONFIG_DIR/sub.env
 ExecStart=/usr/bin/python3 $INSTALL_DIR/sub-server.py
 NoNewPrivileges=yes
