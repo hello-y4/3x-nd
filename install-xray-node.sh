@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.15"
+SCRIPT_VERSION="0.9.16"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -1705,16 +1705,9 @@ on_install_error() {
         fi
       fi
       if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt" ]]; then
+        # iptables-restore 逐条解析保存格式，带引号 --comment 不会被拆错
         "$_ipt" -t nat -N XRAY_NODE_HOP 2>/dev/null || true
-        while read -r _line; do
-          case "$_line" in
-            "-A XRAY_NODE_HOP "*"x-nd managed"*)
-              "$_ipt" -t nat -A XRAY_NODE_HOP -m comment --comment "x-nd managed" -j RETURN 2>/dev/null || true ;;
-            "-A XRAY_NODE_HOP "*|"-A PREROUTING "*"XRAY_NODE_HOP"*)
-              read -ra _args <<<"$_line"
-              "$_ipt" -t nat "${_args[@]}" 2>/dev/null || true ;;
-          esac
-        done <"$ROLLBACK_DIR/hop-before-$_ipt"
+        { echo "*nat"; grep -E '^(-A XRAY_NODE_HOP |-A PREROUTING .*XRAY_NODE_HOP)' "$ROLLBACK_DIR/hop-before-$_ipt" || true; echo "COMMIT"; } | "${_ipt}-restore" --noflush 2>/dev/null || true
       fi
     done
     systemctl daemon-reload >/dev/null 2>&1 || true
