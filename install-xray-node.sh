@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.17"
+SCRIPT_VERSION="0.9.18"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -673,7 +673,15 @@ class BoundedServer(ThreadingHTTPServer):
                 pass
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            # 线程创建阶段失败时 process_request_thread 不会运行，须在此释放名额并关 socket，防信号量泄漏
+            _sem.release()
+            try:
+                self.shutdown_request(request)
+            except Exception:
+                pass
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
@@ -714,11 +722,12 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
     '{key:$key, tos:$tos, type:"PC", model:"xray-node", name:$name}' \
     >"$TMPDIR_WORK/warp-reg-body.json"
-  curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -X POST "$base/reg" \
+  # 注册 POST 不自动重试：超时时服务端可能已建设备记录，盲重试会重复注册；失败后重跑脚本复用已存 warp-reg.json
+  curl -fsS --connect-timeout 15 --max-time 60 -X POST "$base/reg" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     --data @"$TMPDIR_WORK/warp-reg-body.json" \
-    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || return 1
+    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || { warn "WARP 注册请求失败（可能已在服务端注册但响应未达，未自动重试防重复设备；重跑脚本将复用已有注册或重新注册）"; return 1; }
   reg_id="$(jq -r '.id // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
   reg_token="$(jq -r '.token // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
   [[ -n "$reg_id" && -n "$reg_token" ]] || return 1
@@ -731,12 +740,13 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
   jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
     '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
     >"$TMPDIR_WORK/warp-enroll-body.json"
-  curl -fsS --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -X PATCH "$base/reg/$reg_id" \
+  # enroll PATCH 同样不自动重试（不假设幂等），失败重跑复用注册
+  curl -fsS --connect-timeout 15 --max-time 60 -X PATCH "$base/reg/$reg_id" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer $reg_token" \
     --data @"$TMPDIR_WORK/warp-enroll-body.json" \
-    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
+    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || { warn "WARP enroll 请求失败（未自动重试；重跑脚本复用已有注册）"; return 1; }
   jq -n \
     --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
     --slurpfile r "$TMPDIR_WORK/warp-enroll-resp.json" '
@@ -750,38 +760,83 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     >"$TMPDIR_WORK/warp-reg.json" || return 1
   jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
 }
+# hop 链所有权：专属链名 XND_HOP（旧 XRAY_NODE_HOP 兼容清理）；完整结构=精确标记+单条 UDP REDIRECT，无多余规则
+hop_chain_owned() { # $1=iptables命令 $2=链名 [$3=预期REDIRECT端口，空=任意端口]
+  local _chain _rules
+  _chain="$("$1" -t nat -S "$2" 2>/dev/null)" || return 1
+  grep -qF -- "-A $2 -m comment --comment \"x-nd managed\"" <<<"$_chain" || return 1
+  if [[ -n "${3:-}" ]]; then
+    grep -qE "^-A $2 -p udp .* -j REDIRECT --to-ports $3\$" <<<"$_chain" || return 1
+  else
+    grep -qE "^-A $2 -p udp .* -j REDIRECT --to-ports [0-9]+\$" <<<"$_chain" || return 1
+  fi
+  _rules="$(grep -c "^-A $2 " <<<"$_chain" || true)"
+  [[ "$_rules" == 2 ]]
+}
+clean_hop_chain() { # $1=iptables命令 $2=链名；不存在/已清理返回0，非x-nd所有返回1不删
+  "$1" -t nat -S "$2" >/dev/null 2>&1 || return 0
+  hop_chain_owned "$1" "$2" || return 1
+  # 只删带 x-nd 标记的 PREROUTING 跳转（旧链跳转无标记，链所有权已验证后删一条兼容）
+  while "$1" -t nat -C PREROUTING -p udp -m comment --comment "x-nd managed" -j "$2" >/dev/null 2>&1; do
+    "$1" -t nat -D PREROUTING -p udp -m comment --comment "x-nd managed" -j "$2" >/dev/null 2>&1 || break
+  done
+  [[ "$2" == XRAY_NODE_HOP ]] && { "$1" -t nat -D PREROUTING -p udp -j "$2" >/dev/null 2>&1 || true; }
+  "$1" -t nat -F "$2" >/dev/null 2>&1 || true
+  "$1" -t nat -X "$2" >/dev/null 2>&1 || true
+  return 0
+}
 build_hop_sh() { # $1=on/off $2=range $3=hy2_port
   cat <<'HOP_EOF'
 #!/usr/bin/env bash
-# xray-node Hy2 端口跳跃规则（脚本生成，勿手改）
+# xray-node Hy2 端口跳跃规则（脚本生成，勿手改；专属链 XND_HOP，旧 XRAY_NODE_HOP 兼容清理）
 set -u
+_chain_owned() { # $1=链名 [$2=预期端口] 完整结构：精确标记+单条UDP REDIRECT+无多余规则
+  _c="$("$IPT" -t nat -S "$1" 2>/dev/null)" || return 1
+  grep -qF -- "-A $1 -m comment --comment \"x-nd managed\"" <<<"$_c" || return 1
+  if [[ -n "${2:-}" ]]; then
+    grep -qE "^-A $1 -p udp .* -j REDIRECT --to-ports $2\$" <<<"$_c" || return 1
+  else
+    grep -qE "^-A $1 -p udp .* -j REDIRECT --to-ports [0-9]+\$" <<<"$_c" || return 1
+  fi
+  [[ "$(grep -c "^-A $1 " <<<"$_c" || true)" == 2 ]]
+}
+_clean_chain() { # $1=链名；不存在/已清理0，非所有1
+  "$IPT" -t nat -S "$1" >/dev/null 2>&1 || return 0
+  _chain_owned "$1" || return 1
+  while "$IPT" -t nat -C PREROUTING -p udp -m comment --comment "x-nd managed" -j "$1" >/dev/null 2>&1; do
+    "$IPT" -t nat -D PREROUTING -p udp -m comment --comment "x-nd managed" -j "$1" >/dev/null 2>&1 || break
+  done
+  [[ "$1" == XRAY_NODE_HOP ]] && { "$IPT" -t nat -D PREROUTING -p udp -j "$1" >/dev/null 2>&1 || true; }
+  "$IPT" -t nat -F "$1" >/dev/null 2>&1 || true
+  "$IPT" -t nat -X "$1" >/dev/null 2>&1 || true
+  return 0
+}
 for IPT in iptables ip6tables; do
   command -v "$IPT" >/dev/null || continue
   if [[ "$IPT" == ip6tables ]] && ! "$IPT" -t nat -L >/dev/null 2>&1; then
     echo "[!] ip6tables 不支持 nat，跳过 IPv6 跳跃规则" >&2; continue
   fi
-  # 所有权检查：同名链存在时须含精确 x-nd 标记，否则不删（任意 REDIRECT 不算归属）
-  if "$IPT" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
-    _chain="$("$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
-    if ! grep -q 'x-nd managed' <<<"$_chain"; then
-      echo "[x] $IPT 存在同名链 XRAY_NODE_HOP 且非 x-nd 所有（无精确标记），拒绝删除，请手动处理" >&2
-      exit 1
-    fi
-    "$IPT" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-    "$IPT" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-    "$IPT" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
-  fi
+  # 旧链兼容清理：带完整标记结构才删，非所有保留并警告（不阻塞新链）
+  _clean_chain XRAY_NODE_HOP || echo "[!] $IPT 旧链 XRAY_NODE_HOP 非 x-nd 所有，保留不删" >&2
 HOP_EOF
   if [[ "$1" == on ]]; then
-    printf '  "$IPT" -t nat -N XRAY_NODE_HOP || exit 1\n'
-    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -p udp --dport %s -j REDIRECT --to-ports %s || exit 1\n' "${2/-/:}" "$3"
-    # 标记放链尾且无 -j 目标（计数规则不终止），绝不能加 RETURN 目标截断 REDIRECT
-    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -m comment --comment "x-nd managed" || exit 1\n'
-    printf '  "$IPT" -t nat -A PREROUTING -p udp -j XRAY_NODE_HOP || exit 1\n'
-    printf '  "$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q "x-nd managed" || exit 1\n'
-    printf '  "$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q REDIRECT || exit 1\n'
-    printf '  "$IPT" -t nat -S PREROUTING 2>/dev/null | grep -q XRAY_NODE_HOP || exit 1\n'
-    printf '  echo "[+] $IPT 跳跃规则已生效"\n'
+    cat <<HOP_ON_EOF
+  if ! _clean_chain XND_HOP; then
+    echo "[x] \$IPT 存在同名链 XND_HOP 且非 x-nd 所有（结构不符），拒绝删除，请手动处理" >&2
+    exit 1
+  fi
+  "\$IPT" -t nat -N XND_HOP || exit 1
+  "\$IPT" -t nat -A XND_HOP -p udp --dport ${2/-/:} -j REDIRECT --to-ports $3 || exit 1
+  "\$IPT" -t nat -A XND_HOP -m comment --comment "x-nd managed" || exit 1
+  "\$IPT" -t nat -A PREROUTING -p udp -m comment --comment "x-nd managed" -j XND_HOP || exit 1
+  _chain_owned XND_HOP $3 || exit 1
+  "\$IPT" -t nat -S PREROUTING 2>/dev/null | grep -qF -- '-m comment --comment "x-nd managed" -j XND_HOP' || exit 1
+  echo "[+] \$IPT 跳跃规则已生效"
+HOP_ON_EOF
+  else
+    cat <<'HOP_OFF_EOF'
+  _clean_chain XND_HOP || echo "[!] $IPT 链 XND_HOP 非 x-nd 所有，保留不删" >&2
+HOP_OFF_EOF
   fi
   printf 'done\nexit 0\n'
 }
@@ -831,14 +886,22 @@ if [[ "$SELF_TEST_LIFECYCLE" == 1 ]]; then
     fi
   done
   [[ -f /usr/x-nd-summary.txt ]] && echo "汇总文件存在" || echo "汇总文件不存在（未安装，跳过）"
-  command -v iptables >/dev/null && iptables -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q 'x-nd managed' \
-    && echo "hop 链存在且带 x-nd 标记" || echo "hop 链不存在或无标记（未开跳跃/未安装，跳过）"
+  command -v iptables >/dev/null && { hop_chain_owned iptables XND_HOP || hop_chain_owned iptables XRAY_NODE_HOP; } \
+    && echo "hop 链存在且结构属 x-nd（XND_HOP/旧链）" || echo "hop 链不存在或结构不符（未开跳跃/未安装，跳过）"
   log "生命周期清单输出完成（真机项需手动执行）"
   exit 0
 fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
-  _sc_fail=0
+  _sc_fail=0 _sc_pid="" _sc_tmp=""
+  _sc_cleanup() { # 统一清理：无论正常/失败/中断都杀后台订阅进程并删临时目录
+    [[ -n "${_sc_pid:-}" ]] && { kill "$_sc_pid" 2>/dev/null || true; wait "$_sc_pid" 2>/dev/null || true; _sc_pid=""; }
+    [[ -n "${_sc_tmp:-}" && -d "$_sc_tmp" ]] && rm -rf "$_sc_tmp"
+    _sc_tmp=""
+  }
+  trap _sc_cleanup EXIT
+  trap '_sc_cleanup; exit 130' INT
+  trap '_sc_cleanup; exit 143' TERM
   _sc_run() { # $1=说明 $2=期望子串 $3...=env
     local _desc="$1" _expect="$2"; shift 2
     local _out
@@ -866,15 +929,15 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     SUB_FILE="$_sc_tmp/sub.txt" CLASH_SERVE_FILE="$_sc_tmp/clash.yaml" SUB_CERT="" SUB_KEY="" \
     python3 "$_sc_tmp/sub-server.py" & _sc_pid=$!
   sleep 1
-  _code() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$_sc_port$1"; }
+  _code() { local _c; _c="$(curl -s --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$_sc_port$1" 2>/dev/null || true)"; echo "${_c:-000}"; }
+  # 等订阅服务真正监听（慢环境 sleep 1 不够会误报 200/404 失败）
+  for _i in $(seq 1 50); do [[ "$(_code /sctestpath)" != 000 ]] && break; sleep 0.2; done
   [[ "$(_code /sctestpath)" == 200 ]] && log "场景通过：订阅 200" || { warn "场景失败：订阅 200"; _sc_fail=1; }
   [[ "$(_code /nope)" == 404 ]] && log "场景通过：订阅 404" || { warn "场景失败：订阅 404"; _sc_fail=1; }
   _last=""
   for _i in $(seq 1 65); do _last="$(_code /sctestpath)"; done
   [[ "$_last" == 429 ]] && log "场景通过：订阅限速 429" || { warn "场景失败：订阅限速（末次 $_last）"; _sc_fail=1; }
-  kill "$_sc_pid" 2>/dev/null || true
-  wait "$_sc_pid" 2>/dev/null || true
-  rm -rf "$_sc_tmp"
+  _sc_cleanup
   echo "需真机验证：首次/重复安装、卸载后重装、证书续期失败回退、降权用户读证书（dry-run 与本地实测不改系统）"
   [[ "$_sc_fail" == 0 ]] || die "场景测试有失败项"
   log "场景测试全部通过"
@@ -964,6 +1027,75 @@ if [[ "$SELF_TEST" == 1 ]]; then
     || die "self-test 失败：hop unit 开机恢复"
   rm -f "$_hop_tmp"
   log "self-test 端口跳跃脚本与开机恢复 unit 通过"
+  # iptables mock：验证 hop.sh 创建/重复执行幂等/清理只删带标记跳转/外国同名链不删
+  _mock_dir="$(mktemp -d)"; mkdir -p "$_mock_dir/bin" "$_mock_dir/state"
+  cat >"$_mock_dir/bin/iptables" <<'MOCK_EOF'
+#!/usr/bin/env bash
+# 假 iptables：状态存 $MOCK_STATE/<prog>-<chain>.rules（-S 格式行），PREROUTING 同理
+prog="$(basename "$0")"; state="${MOCK_STATE:?}"
+[[ "$1" == -t && "$2" == nat ]] && shift 2
+op="$1"; chain="${2:-}"; shift 2 || true
+file="$state/$prog-$chain.rules"
+fmt() { # 把参数重构成 -S 行（comment 值加引号）
+  local out="-A $chain" a
+  for a in "$@"; do
+    if [[ "$a" == "x-nd managed" ]]; then out+=" \"$a\""; else out+=" $a"; fi
+  done
+  echo "$out"
+}
+case "$op" in
+  -L) exit 0 ;;
+  -S)
+    [[ -f "$file" ]] || exit 1
+    if [[ "$chain" == PREROUTING ]]; then echo "-P PREROUTING ACCEPT"; else echo "-N $chain"; fi
+    cat "$file" ;;
+  -N) [[ -f "$file" ]] && exit 1; : >"$file" ;;
+  -A) [[ -f "$file" ]] || exit 1; fmt "$@" >>"$file" ;;
+  -C) grep -qxF -- "$(fmt "$@")" "$file" 2>/dev/null ;;
+  -D)
+    line="$(fmt "$@")"; grep -qxF -- "$line" "$file" 2>/dev/null || exit 1
+    grep -vxF -- "$line" "$file" >"$file.tmp" || true; mv "$file.tmp" "$file" ;;
+  -F) [[ -f "$file" ]] && : >"$file" ;;
+  -X) rm -f "$file" ;;
+  *) exit 1 ;;
+esac
+MOCK_EOF
+  cp "$_mock_dir/bin/iptables" "$_mock_dir/bin/ip6tables"
+  chmod +x "$_mock_dir/bin/iptables" "$_mock_dir/bin/ip6tables"
+  # PREROUTING 预置外国无标记跳转 + 无关规则，清理时必须保留
+  for _p in iptables ip6tables; do
+    printf '%s\n' '-A PREROUTING -p udp -j XND_HOP' '-A PREROUTING -p tcp --dport 22 -j ACCEPT' >"$_mock_dir/state/$_p-PREROUTING.rules"
+  done
+  build_hop_sh on 20000-30000 8443 >"$_mock_dir/hop.sh"
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop.sh" >/dev/null \
+    || die "self-test 失败：hop mock 首次创建"
+  grep -q 'REDIRECT --to-ports 8443' "$_mock_dir/state/iptables-XND_HOP.rules" \
+    || die "self-test 失败：hop mock 未建 REDIRECT"
+  grep -qF -- '-m comment --comment "x-nd managed" -j XND_HOP' "$_mock_dir/state/iptables-PREROUTING.rules" \
+    || die "self-test 失败：hop mock PREROUTING 跳转缺标记"
+  # 重复执行幂等：标记跳转仍只有一条，外国跳转保留
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop.sh" >/dev/null \
+    || die "self-test 失败：hop mock 重复执行"
+  [[ "$(grep -c 'x-nd managed.*-j XND_HOP' "$_mock_dir/state/iptables-PREROUTING.rules")" == 1 ]] \
+    || die "self-test 失败：hop mock 标记跳转重复"
+  # 关闭清理：链删除，外国无标记跳转与无关规则保留
+  build_hop_sh off "" 8443 >"$_mock_dir/hop-off.sh"
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop-off.sh" >/dev/null \
+    || die "self-test 失败：hop mock 清理"
+  [[ ! -f "$_mock_dir/state/iptables-XND_HOP.rules" ]] || die "self-test 失败：hop mock 链未清理"
+  grep -qxF -- '-A PREROUTING -p udp -j XND_HOP' "$_mock_dir/state/iptables-PREROUTING.rules" \
+    || die "self-test 失败：hop 清理误删外国无标记跳转"
+  grep -q 'dport 22' "$_mock_dir/state/iptables-PREROUTING.rules" \
+    || die "self-test 失败：hop 清理误删无关规则"
+  # 外国同名链（有 REDIRECT 无标记）：on 必须拒绝且不删
+  printf '%s\n' '-A XND_HOP -p udp --dport 20000:30000 -j REDIRECT --to-ports 9999' >"$_mock_dir/state/iptables-XND_HOP.rules"
+  if MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop.sh" >/dev/null 2>&1; then
+    die "self-test 失败：hop 外国同名链未拒绝"
+  fi
+  grep -q 'to-ports 9999' "$_mock_dir/state/iptables-XND_HOP.rules" \
+    || die "self-test 失败：hop 误删外国同名链"
+  rm -rf "$_mock_dir"
+  log "self-test hop iptables mock 通过（创建/幂等/只删标记/外国链保留）"
   _xray_bin=""
   [[ -x /usr/local/xray-node/xray ]] && _xray_bin=/usr/local/xray-node/xray
   [[ -z "$_xray_bin" ]] && _xray_bin="$(command -v xray || true)"
@@ -1041,6 +1173,15 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'BoundedServer' "$0" || die "self-test 失败：订阅线程未受信号量约束"
   grep -q -- '--connect-timeout 15 --max-time 300' "$0" || die "self-test 失败：下载缺超时"
   grep -q 'SELF_TEST_LIFECYCLE' "$0" || die "self-test 失败：缺生命周期测试"
+  grep -q 'XND_HOP' "$0" || die "self-test 失败：hop 未用专属链名 XND_HOP"
+  grep -q 'hop_chain_owned' "$0" || die "self-test 失败：hop 缺完整结构所有权验证"
+  if grep -q -- '--retry 3 --retry-max-time 180 -X POS[T]' "$0"; then die "self-test 失败：WARP 注册 POST 仍自动重试"; fi
+  if grep -q -- '--retry 3 --retry-max-time 180 -X PAT[CH]' "$0"; then die "self-test 失败：WARP enroll PATCH 仍自动重试"; fi
+  grep -q '_sem.release()' "$0" || die "self-test 失败：订阅信号量异常路径未释放"
+  grep -q 'FragmentPath' "$0" || die "self-test 失败：服务 linked 未记 FragmentPath"
+  if grep -q 'echo cubi[c]' "$0"; then die "self-test 失败：BBR 读取失败仍猜 cubic"; fi
+  grep -q '_sc_cleanup' "$0" || die "self-test 失败：场景测试缺统一 trap 清理"
+  grep -q -- '--max-time 5' "$0" || die "self-test 失败：场景测试 curl 缺超时"
   log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1132,9 +1273,10 @@ backup_bbr_prev() { # 首次写 BBR 配置前保存原拥塞控制/qdisc，卸�
     cp -a /etc/sysctl.d/99-xray-node-bbr.conf /etc/xray-node/bbr-conf-orig.txt
   fi
   [[ -f /etc/xray-node/bbr-prev.txt ]] && return 0
+  # 读取失败记录空值（不猜 cubic/fq_codel），恢复时空值跳过不覆盖真实状态
   {
-    echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
-    echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+    echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+    echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
   } >/etc/xray-node/bbr-prev.txt
 }
 restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无标记无备份的用户文件不删
@@ -1154,8 +1296,8 @@ restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无标记无�
     local _cc _qd
     _cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/xray-node/bbr-prev.txt | head -1)"
     _qd="$(sed -n 's/^default_qdisc=//p' /etc/xray-node/bbr-prev.txt | head -1)"
-    [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
-    [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+    if [[ -n "$_cc" ]]; then sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true; else warn "BBR 原拥塞控制未取得（记录为空），跳过恢复不猜值"; fi
+    if [[ -n "$_qd" ]]; then sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true; else warn "BBR 原 qdisc 未取得（记录为空），跳过恢复不猜值"; fi
     rm -f /etc/xray-node/bbr-prev.txt
     log "已恢复安装前拥塞控制 ${_cc:-未知} / qdisc ${_qd:-未知}"
   else
@@ -1188,16 +1330,9 @@ do_uninstall() {
   systemctl daemon-reload
   for ipt in iptables ip6tables; do
     command -v "$ipt" >/dev/null || continue
-    if "$ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
-      _chain="$("$ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
-      if grep -q 'x-nd managed' <<<"$_chain"; then
-        "$ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-        "$ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-        "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
-      else
-        warn "$ipt 同名链 XRAY_NODE_HOP 非 x-nd 所有，保留不删"
-      fi
-    fi
+    for _hop_chain in XND_HOP XRAY_NODE_HOP; do
+      clean_hop_chain "$ipt" "$_hop_chain" || warn "$ipt 同名链 $_hop_chain 非 x-nd 所有，保留不删"
+    done
   done
   restore_bbr_prev
   if command -v ufw >/dev/null; then
@@ -1642,22 +1777,28 @@ done
 _rb_add "/root/.acme.sh" || die "acme.sh 状态快照备份失败，已停止安装（不继续以免失败无法回滚）"
 : >"$ROLLBACK_DIR/services"
 for _svc in xray-node xray-node-sub xray-node-hop; do
-  echo "$_svc $(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found) $(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >>"$ROLLBACK_DIR/services"
+  printf '%s\t%s\t%s\t%s\n' "$_svc" \
+    "$(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found)" \
+    "$(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" \
+    "$(systemctl show -p FragmentPath --value "$_svc" 2>/dev/null || true)" >>"$ROLLBACK_DIR/services"
 done
 # 系统参数：BBR 安装前运行值
+# 读取失败记录空值，回滚时跳过（不猜 cubic/fq_codel 覆盖真实状态）
 {
-  echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
-  echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+  echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
 } >"$ROLLBACK_DIR/sysparams"
 # 防火墙：ufw 规则清单 + hop 链状态（v4/v6 分开存）
 : >"$ROLLBACK_DIR/ufw-before"
 command -v ufw >/dev/null && ufw status 2>/dev/null | awk '$2=="ALLOW"{print $1} $3=="ALLOW"{print $1}' >"$ROLLBACK_DIR/ufw-before" || true
 for _ipt in iptables ip6tables; do
-  : >"$ROLLBACK_DIR/hop-before-$_ipt"
-  if command -v "$_ipt" >/dev/null && "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
-    "$_ipt" -t nat -S XRAY_NODE_HOP >"$ROLLBACK_DIR/hop-before-$_ipt" 2>/dev/null || true
-    "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep XRAY_NODE_HOP >>"$ROLLBACK_DIR/hop-before-$_ipt" || true
-  fi
+  for _hop_chain in XND_HOP XRAY_NODE_HOP; do
+    : >"$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain"
+    if command -v "$_ipt" >/dev/null && "$_ipt" -t nat -S "$_hop_chain" >/dev/null 2>&1; then
+      "$_ipt" -t nat -S "$_hop_chain" >"$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" 2>/dev/null || true
+      "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep -w "$_hop_chain" >>"$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" || true
+    fi
+  done
 done
 [[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
 
@@ -1691,8 +1832,8 @@ on_install_error() {
     if [[ -f "$ROLLBACK_DIR/sysparams" ]]; then
       _cc="$(sed -n 's/^tcp_congestion_control=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
       _qd="$(sed -n 's/^default_qdisc=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
-      [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
-      [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+      if [[ -n "$_cc" ]]; then sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true; else warn "回滚：原拥塞控制未取得，跳过恢复不猜值"; fi
+      if [[ -n "$_qd" ]]; then sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true; else warn "回滚：原 qdisc 未取得，跳过恢复不猜值"; fi
     fi
     # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
     if command -v ufw >/dev/null && [[ -f "$ROLLBACK_DIR/ufw-new-rules" ]]; then
@@ -1704,33 +1845,47 @@ on_install_error() {
     # 防火墙：hop 链恢复旧状态（无旧链删链，有旧链按保存规则重建）
     for _ipt in iptables ip6tables; do
       command -v "$_ipt" >/dev/null || continue
-      if "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
-        _chain="$("$_ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
-        if grep -q 'x-nd managed' <<<"$_chain"; then
-          "$_ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-          "$_ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-          "$_ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+      for _hop_chain in XND_HOP XRAY_NODE_HOP; do
+        clean_hop_chain "$_ipt" "$_hop_chain" || warn "回滚：$_ipt 链 $_hop_chain 非 x-nd 所有，保留不删"
+        # 旧链快照仅在链当前不存在时重建（外国链未被动过则不重复恢复）
+        if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" ]] && ! "$_ipt" -t nat -S "$_hop_chain" >/dev/null 2>&1; then
+          "$_ipt" -t nat -N "$_hop_chain" 2>/dev/null || true
+          # iptables-restore 解析保存格式，带引号 --comment 不拆错；PREROUTING 跳转已存在则跳过防重复
+          { echo "*nat"
+            grep -E "^-A $_hop_chain " "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" || true
+            while read -r _pre_line; do
+              "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep -qxF -- "$_pre_line" || echo "$_pre_line"
+            done < <(grep -E "^-A PREROUTING .* -j $_hop_chain( |\$)" "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" || true)
+            echo "COMMIT"; } | "${_ipt}-restore" --noflush 2>/dev/null || true
         fi
-      fi
-      if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt" ]]; then
-        # iptables-restore 逐条解析保存格式，带引号 --comment 不会被拆错
-        "$_ipt" -t nat -N XRAY_NODE_HOP 2>/dev/null || true
-        { echo "*nat"; grep -E '^(-A XRAY_NODE_HOP |-A PREROUTING .*XRAY_NODE_HOP)' "$ROLLBACK_DIR/hop-before-$_ipt" || true; echo "COMMIT"; } | "${_ipt}-restore" --noflush 2>/dev/null || true
-      fi
+      done
     done
     systemctl daemon-reload >/dev/null 2>&1 || true
-    while read -r _svc _enabled _active; do
+    while IFS=$'\t' read -r _svc _enabled _active _fragment; do
+      # 只处理脚本自有 unit 名，not-found 清理不碰其他 unit
+      case "$_svc" in xray-node|xray-node-sub|xray-node-hop) ;; *) continue ;; esac
       case "$_enabled" in
         enabled) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
         disabled) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
-        masked) systemctl mask "$_svc" >/dev/null 2>&1 || true ;;
+        masked|masked-runtime) systemctl mask "$_svc" >/dev/null 2>&1 || true ;;
         enabled-runtime) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl enable --runtime "$_svc" >/dev/null 2>&1 || true ;;
-        linked|linked-runtime) systemctl unmask "$_svc" >/dev/null 2>&1 || true ;;
-        not-found|*) systemctl disable "$_svc" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/multi-user.target.wants/$_svc.service" "/etc/systemd/system/$_svc.service" ;;
+        linked|linked-runtime)
+          # linked: unit 是指向 FragmentPath 的链接，按记录重建；fragment 不可用不强行
+          systemctl unmask "$_svc" >/dev/null 2>&1 || true
+          if [[ -n "${_fragment:-}" && -f "$_fragment" && "$_fragment" != "/etc/systemd/system/$_svc.service" ]]; then
+            ln -sf "$_fragment" "/etc/systemd/system/$_svc.service" 2>/dev/null || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+          else
+            warn "回滚：服务 $_svc 原为 $_enabled 但 FragmentPath 不可用（${_fragment:-空}），链接关系未恢复"
+          fi ;;
+        not-found) systemctl disable "$_svc" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/multi-user.target.wants/$_svc.service" "/etc/systemd/system/$_svc.service" ;;
+        *) systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
       esac
       case "$_active" in
         active) systemctl restart "$_svc" >/dev/null 2>&1 || true ;;
-        inactive|failed) systemctl stop "$_svc" >/dev/null 2>&1 || true ;;
+        inactive) systemctl stop "$_svc" >/dev/null 2>&1 || true ;;
+        failed) # failed 本身无法还原（失败原因/计数不可重建），按 stop 处理并清失败标记
+          systemctl stop "$_svc" >/dev/null 2>&1 || true; systemctl reset-failed "$_svc" >/dev/null 2>&1 || true ;;
       esac
     done <"$ROLLBACK_DIR/services"
     if [[ "${EXISTING:-0}" == 1 ]]; then
