@@ -53,13 +53,15 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.4"
+SCRIPT_VERSION="0.9.5"
 DRY_RUN=0
 SELF_TEST=0
+SELF_TEST_WARP=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
+    --self-test-warp) SELF_TEST_WARP=1 ;;
     -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
@@ -75,7 +77,7 @@ cleanup_residuals() {
   [[ -n "${TMPDIR_WORK:-}" ]] && rm -rf "$TMPDIR_WORK"
   rm -f /tmp/install-xray-node.sh
   find /root /tmp -maxdepth 1 -type f \( -name '*.sh.[0-9]*' -o -name '*.tar.gz.[0-9]*' -o -name '*.zip.[0-9]*' -o -name '*.deb.[0-9]*' \) -delete 2>/dev/null || true
-  rm -rf /root/xray-node-backup-* /root/argo-node-backup-*
+  rm -rf /root/xray-node-backup-*
   log "已清理残余临时/备份文件"
 }
 
@@ -542,7 +544,7 @@ rules:
 YAML
 }
 
-# 订阅短链服务（python3 标准库，只认两条精确路径，其余 404，不记访问日志）
+# 订阅短链服务（python3 标准库，只认两条精确路径，其余返回空 404，不记访问日志）
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
@@ -563,7 +565,9 @@ class Handler(BaseHTTPRequestHandler):
     def _serve(self, head_only=False):
         route = ROUTES.get(self.path.split("?", 1)[0])
         if route is None:
-            self.close_connection = True
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         try:
             with open(route[0], "rb") as f:
@@ -606,6 +610,102 @@ server.serve_forever()
 PYEOF
 }
 
+register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
+  local base="https://api.cloudflareclient.com/v0a4471"
+  local ver="a-6.35-4471" host_name wg_pub reg_id reg_token
+  host_name="$(hostname)"
+  # 注册先要一个 WireGuard 公钥占位（enroll MASQUE 密钥时会替换它）
+  openssl genpkey -algorithm X25519 -out "$TMPDIR_WORK/wg.pem" >/dev/null 2>&1 || return 1
+  wg_pub="$(openssl pkey -in "$TMPDIR_WORK/wg.pem" -pubout -outform DER 2>/dev/null \
+    | tail -c 32 | base64 -w0)"
+  [[ -n "$wg_pub" ]] || return 1
+  jq -n --arg key "$wg_pub" --arg name "$host_name" \
+    --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+    '{key:$key, tos:$tos, type:"PC", model:"xray-node", name:$name}' \
+    >"$TMPDIR_WORK/warp-reg-body.json"
+  curl -fsS --max-time 20 -X POST "$base/reg" \
+    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
+    -H "Content-Type: application/json" \
+    --data @"$TMPDIR_WORK/warp-reg-body.json" \
+    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || return 1
+  reg_id="$(jq -r '.id // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
+  reg_token="$(jq -r '.token // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
+  [[ -n "$reg_id" && -n "$reg_token" ]] || return 1
+  # enroll ECDSA P-256 密钥
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+    -out "$TMPDIR_WORK/masque-key.pem" >/dev/null 2>&1 || return 1
+  local pub_der_b64
+  pub_der_b64="$(openssl pkey -in "$TMPDIR_WORK/masque-key.pem" -pubout -outform DER 2>/dev/null | base64 -w0)"
+  [[ -n "$pub_der_b64" ]] || return 1
+  jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
+    '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
+    >"$TMPDIR_WORK/warp-enroll-body.json"
+  curl -fsS --max-time 20 -X PATCH "$base/reg/$reg_id" \
+    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $reg_token" \
+    --data @"$TMPDIR_WORK/warp-enroll-body.json" \
+    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
+  jq -n \
+    --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
+    --slurpfile r "$TMPDIR_WORK/warp-enroll-resp.json" '
+    ($r[0].config) as $c
+    | {privateKey: $priv,
+       publicKey: $c.peers[0].public_key,
+       address: ([$c.interface.addresses.v4, $c.interface.addresses.v6]
+                 | map(select(. != null and . != ""))),
+       endpoint: ((env.WARP_ENDPOINT // $c.peers[0].endpoint.v4 // "162.159.198.2")
+                  | sub(":[0-9]+$"; ""))}' \
+    >"$TMPDIR_WORK/warp-reg.json" || return 1
+  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
+}
+build_hop_sh() { # $1=on/off $2=range $3=hy2_port
+  cat <<'HOP_EOF'
+#!/usr/bin/env bash
+# xray-node Hy2 端口跳跃规则（脚本生成，勿手改）
+set -u
+for IPT in iptables ip6tables; do
+  command -v "$IPT" >/dev/null || continue
+  "$IPT" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
+  "$IPT" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
+  "$IPT" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+HOP_EOF
+  if [[ "$1" == on ]]; then
+    printf '  "$IPT" -t nat -N XRAY_NODE_HOP\n'
+    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -p udp --dport %s -j REDIRECT --to-ports %s\n' "${2/-/:}" "$3"
+    printf '  "$IPT" -t nat -A PREROUTING -p udp -j XRAY_NODE_HOP\n'
+  fi
+  printf 'done\nexit 0\n'
+}
+build_hop_unit() { # $1=install_dir
+  cat <<EOF
+[Unit]
+Description=Xray Node Hy2 Port Hopping Rules
+After=network-pre.target
+Before=xray-node.service
+
+[Service]
+Type=oneshot
+ExecStart=$1/hop.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+if [[ "$SELF_TEST_WARP" == 1 ]]; then
+  command -v jq >/dev/null || die "--self-test-warp 需要 jq"
+  TMPDIR_WORK="$(mktemp -d)"
+  trap 'rm -rf "$TMPDIR_WORK"' EXIT
+  if register_warp_masque; then
+    build_warp_outbound "$TMPDIR_WORK/warp-reg.json" | jq -e '.tag == "warp-masque" and .settings.address' >/dev/null \
+      || die "WARP 注册成功但出站生成失败"
+    log "WARP MASQUE 真实注册测试通过（端点 $(jq -r '.endpoint // "默认"' "$TMPDIR_WORK/warp-reg.json")，测试设备未保存）"
+    exit 0
+  fi
+  die "WARP MASQUE 真实注册测试失败"
+fi
 if [[ "$SELF_TEST" == 1 ]]; then
   command -v jq >/dev/null || die "self-test 需要 jq"
   CLIENT_UUID="00000000-0000-4000-8000-000000000000"
@@ -660,6 +760,51 @@ if [[ "$SELF_TEST" == 1 ]]; then
     build_sub_server_py >"$_sub_tmp"
     python3 -m py_compile "$_sub_tmp" || die "self-test 失败：订阅服务 python 语法"
     rm -f "$_sub_tmp"
+  fi
+  # Mihomo YAML 解析（有 PyYAML 才测）+ 内核校验（有 mihomo/clash 才测）
+  NEED_XHTTP=1 NEED_HY2=1
+  _yaml_tmp="$(mktemp)"
+  build_clash_yaml >"$_yaml_tmp"
+  if python3 -c 'import yaml' 2>/dev/null; then
+    python3 -c 'import yaml,sys; d=yaml.safe_load(open(sys.argv[1])); assert d["proxies"] and d["rules"]' "$_yaml_tmp" \
+      || { rm -f "$_yaml_tmp"; die "self-test 失败：Clash YAML 解析"; }
+    log "self-test Clash YAML 解析通过"
+  else
+    warn "self-test 无 PyYAML，跳过 YAML 解析"
+  fi
+  _mihomo_bin="$(command -v mihomo || command -v clash-meta || command -v clash || true)"
+  if [[ -n "$_mihomo_bin" ]]; then
+    "$_mihomo_bin" -t -f "$_yaml_tmp" >/dev/null 2>&1 \
+      || { rm -f "$_yaml_tmp"; die "self-test 失败：Mihomo 配置校验"; }
+    log "self-test Mihomo 配置校验通过"
+  fi
+  rm -f "$_yaml_tmp"
+  # Hy2 端口跳跃脚本与重启恢复 unit
+  _hop_tmp="$(mktemp)"
+  build_hop_sh on 20000-30000 8443 >"$_hop_tmp"
+  bash -n "$_hop_tmp" || die "self-test 失败：hop.sh 语法"
+  grep -q 'REDIRECT --to-ports 8443' "$_hop_tmp" || die "self-test 失败：hop.sh 转发规则"
+  grep -q -- '--dport 20000:30000' "$_hop_tmp" || die "self-test 失败：hop.sh 端口范围"
+  build_hop_sh off "" 8443 | grep -q REDIRECT && die "self-test 失败：hop off 不应有转发"
+  build_hop_unit /usr/local/xray-node | grep -q 'WantedBy=multi-user.target' \
+    || die "self-test 失败：hop unit 开机恢复"
+  rm -f "$_hop_tmp"
+  log "self-test 端口跳跃脚本与开机恢复 unit 通过"
+  _xray_bin=""
+  [[ -x /usr/local/xray-node/xray ]] && _xray_bin=/usr/local/xray-node/xray
+  [[ -z "$_xray_bin" ]] && _xray_bin="$(command -v xray || true)"
+  if [[ -n "$_xray_bin" ]]; then
+    _keys="$("$_xray_bin" x25519)"
+    REALITY_PRIVATE_KEY="$(printf '%s' "$_keys" | sed -n 's/.*PrivateKey: *//p; s/.*Private key: *//p' | head -1)"
+    REALITY_PUBLIC_KEY="$(printf '%s' "$_keys" | sed -n 's/.*Password: *//p; s/.*PublicKey: *//p; s/.*Public key: *//p' | head -1)"
+    NEED_XHTTP=1 NEED_HY2=0 ROUTING_MODE="full" EXIT_TAG="direct" XHTTP_SPLIT="off"
+    _cfg_tmp="$(mktemp)"
+    build_xray_config "" >"$_cfg_tmp"
+    "$_xray_bin" run -test -config "$_cfg_tmp" >/dev/null 2>&1 || { rm -f "$_cfg_tmp"; die "self-test 失败：Xray 内核拒绝配置"; }
+    rm -f "$_cfg_tmp"
+    log "self-test 内核校验通过（$_xray_bin）"
+  else
+    warn "self-test 未找到 Xray 二进制，跳过内核校验（正式安装时会校验）"
   fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -752,6 +897,26 @@ do_uninstall() {
     "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
   done
   rm -f /etc/sysctl.d/99-xray-node-bbr.conf
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    local rule
+    if [[ -f /etc/xray-node/ufw-rules.txt ]]; then
+      while read -r rule; do
+        [[ -n "$rule" ]] && ufw delete allow "$rule" >/dev/null 2>&1 || true
+      done </etc/xray-node/ufw-rules.txt
+    elif [[ -f /etc/xray-node/config.json ]] && command -v python3 >/dev/null; then
+      python3 - <<'PYEOF' | while read -r rule; do ufw delete allow "$rule" >/dev/null 2>&1 || true; done
+import json
+try:
+    cfg = json.load(open("/etc/xray-node/config.json"))
+    for ib in cfg.get("inbounds", []):
+        proto = "udp" if ib.get("protocol") == "hysteria" else "tcp"
+        print(f"{ib['port']}/{proto}")
+except Exception:
+    pass
+PYEOF
+    fi
+    log "ufw 放行规则已清理"
+  fi
   rm -rf /usr/local/xray-node /etc/xray-node
   rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml
   log "卸载完成（acme.sh 证书保留）"
@@ -1179,6 +1344,14 @@ install_acme() {
   fi
   /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
 }
+ACME_STANDALONE=0
+ensure_ufw_80() { # standalone 验证/续期需 TCP 80，ufw 在用时放行并保留
+  ACME_STANDALONE=1
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow 80/tcp >/dev/null 2>&1 || true
+    log "ufw 已放行 TCP 80（证书验证与续期）"
+  fi
+}
 CERT_OK=0
 if [[ "$NEED_CERT" == 0 ]]; then
   log "当前模式无需签发 TLS 证书，跳过"
@@ -1186,6 +1359,7 @@ elif [[ "$IP_MODE" == 1 ]]; then
   _ip_cert_ok=0
   log "申请 Lets Encrypt IP 证书（$PUBLIC_IP，shortlived 约 6 天，80 端口验证）"
   install_acme || true
+  ensure_ufw_80
   if [[ -x /root/.acme.sh/acme.sh ]]; then
     # 已有未到期证书时 --issue 会提示 Add '--force' 并返回非零，此时直接安装已有证书
     /root/.acme.sh/acme.sh --issue --server letsencrypt \
@@ -1217,7 +1391,9 @@ else
        && [[ ! -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
           && ! -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]]; then
       warn "DNS 验证签发失败（token 权限？），改用 80 端口验证（域名需已灰云指向本机、安全组放行 TCP 80）"
-      /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
+      ensure_ufw_80
+      ensure_ufw_80
+    /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
         || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
            || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
         || die "证书签发失败：检查 CF token 权限（Zone Read + DNS Edit），或手动灰云解析到本机并放行 TCP 80 后重跑"
@@ -1319,55 +1495,6 @@ HY2_OBFS_PASSWORD="$(rand_alnum 24)"
 EXIT_TAG="direct"
 WARP_OUTBOUND_FILE=""
 WARP_FAIL=""
-register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
-  local base="https://api.cloudflareclient.com/v0a4471"
-  local ver="a-6.35-4471" host_name wg_pub reg_id reg_token
-  host_name="$(hostname)"
-  # 注册先要一个 WireGuard 公钥占位（enroll MASQUE 密钥时会替换它）
-  openssl genpkey -algorithm X25519 -out "$TMPDIR_WORK/wg.pem" >/dev/null 2>&1 || return 1
-  wg_pub="$(openssl pkey -in "$TMPDIR_WORK/wg.pem" -pubout -outform DER 2>/dev/null \
-    | tail -c 32 | base64 -w0)"
-  [[ -n "$wg_pub" ]] || return 1
-  jq -n --arg key "$wg_pub" --arg name "$host_name" \
-    --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-    '{key:$key, tos:$tos, type:"PC", model:"xray-node", name:$name}' \
-    >"$TMPDIR_WORK/warp-reg-body.json"
-  curl -fsS --max-time 20 -X POST "$base/reg" \
-    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
-    -H "Content-Type: application/json" \
-    --data @"$TMPDIR_WORK/warp-reg-body.json" \
-    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || return 1
-  reg_id="$(jq -r '.id // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
-  reg_token="$(jq -r '.token // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
-  [[ -n "$reg_id" && -n "$reg_token" ]] || return 1
-  # enroll ECDSA P-256 密钥
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
-    -out "$TMPDIR_WORK/masque-key.pem" >/dev/null 2>&1 || return 1
-  local pub_der_b64
-  pub_der_b64="$(openssl pkey -in "$TMPDIR_WORK/masque-key.pem" -pubout -outform DER 2>/dev/null | base64 -w0)"
-  [[ -n "$pub_der_b64" ]] || return 1
-  jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
-    '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
-    >"$TMPDIR_WORK/warp-enroll-body.json"
-  curl -fsS --max-time 20 -X PATCH "$base/reg/$reg_id" \
-    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $reg_token" \
-    --data @"$TMPDIR_WORK/warp-enroll-body.json" \
-    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
-  jq -n \
-    --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
-    --slurpfile r "$TMPDIR_WORK/warp-enroll-resp.json" '
-    ($r[0].config) as $c
-    | {privateKey: $priv,
-       publicKey: $c.peers[0].public_key,
-       address: ([$c.interface.addresses.v4, $c.interface.addresses.v6]
-                 | map(select(. != null and . != ""))),
-       endpoint: ((env.WARP_ENDPOINT // $c.peers[0].endpoint.v4 // "162.159.198.2")
-                  | sub(":[0-9]+$"; ""))}' \
-    >"$TMPDIR_WORK/warp-reg.json" || return 1
-  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
-}
 if [[ "$WARP_MODE" == warp-masque ]]; then
   if [[ -f "$CONFIG_DIR/warp-reg.json" ]] && jq -e '.publicKey and (.address | length > 0)' "$CONFIG_DIR/warp-reg.json" >/dev/null 2>&1; then
     cp -a "$CONFIG_DIR/warp-reg.json" "$TMPDIR_WORK/warp-reg.json"
@@ -1430,47 +1557,21 @@ if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active
   [[ "$NEED_HY2" == 1 ]] && ufw allow "$HY2_PORT/udp" >/dev/null
   [[ "$HY2_HOPPING" == on ]] && ufw allow "${HY2_HOP_RANGE/-/:}/udp" >/dev/null
   [[ "$SUB_MODE" == on ]] && ufw allow "$SUB_PORT/tcp" >/dev/null
+  {
+    [[ "$NEED_XHTTP" == 1 ]] && echo "$XHTTP_PORT/tcp"
+    [[ "$NEED_HY2" == 1 ]] && echo "$HY2_PORT/udp"
+    [[ "$HY2_HOPPING" == on ]] && echo "${HY2_HOP_RANGE/-/:}/udp"
+    [[ "$SUB_MODE" == on ]] && echo "$SUB_PORT/tcp"
+    [[ "${ACME_STANDALONE:-0}" == 1 ]] && echo "80/tcp"
+  } >"$CONFIG_DIR/ufw-rules.txt" || true
   log "ufw 已放行节点端口"
 fi
 
 # ---------- 汇总与订阅打印 ----------
 # ---------- Hy2 端口跳跃（iptables NAT 转发，systemd 持久化） ----------
-cat >"$INSTALL_DIR/hop.sh" <<HOP_EOF
-#!/usr/bin/env bash
-# xray-node Hy2 端口跳跃规则（脚本生成，勿手改）
-set -u
-for IPT in iptables ip6tables; do
-  command -v "\$IPT" >/dev/null || continue
-  "\$IPT" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-  "\$IPT" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-  "\$IPT" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
-HOP_EOF
-if [[ "$HY2_HOPPING" == on ]]; then
-  cat >>"$INSTALL_DIR/hop.sh" <<HOP_EOF
-  "\$IPT" -t nat -N XRAY_NODE_HOP
-  "\$IPT" -t nat -A XRAY_NODE_HOP -p udp --dport ${HY2_HOP_RANGE/-/:} -j REDIRECT --to-ports $HY2_PORT
-  "\$IPT" -t nat -A PREROUTING -p udp -j XRAY_NODE_HOP
-HOP_EOF
-fi
-cat >>"$INSTALL_DIR/hop.sh" <<'HOP_EOF'
-done
-exit 0
-HOP_EOF
+build_hop_sh "$HY2_HOPPING" "${HY2_HOP_RANGE:-}" "$HY2_PORT" >"$INSTALL_DIR/hop.sh"
 chmod 755 "$INSTALL_DIR/hop.sh"
-cat >/etc/systemd/system/xray-node-hop.service <<EOF
-[Unit]
-Description=Xray Node Hy2 Port Hopping Rules
-After=network-pre.target
-Before=xray-node.service
-
-[Service]
-Type=oneshot
-ExecStart=$INSTALL_DIR/hop.sh
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
+build_hop_unit "$INSTALL_DIR" >/etc/systemd/system/xray-node-hop.service
 systemctl daemon-reload
 if [[ "$HY2_HOPPING" == on ]]; then
   systemctl enable xray-node-hop >/dev/null

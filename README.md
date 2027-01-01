@@ -38,3 +38,5 @@ xnode status   # 查看服务状态
 ```
 
 可选环境变量：`XHTTP_PATH`（XHTTP 路径，默认随机 8 位）、`WARP_ENDPOINT`（WARP 端点 IP）、`UPDATE_MODE=on`（安装前系统升级）。
+
+自检：`bash install-xray-node.sh --self-test`（配置/YAML/跳跃脚本，有 Xray/Mihomo 二进制时做内核校验）；WARP 真实注册测试：`bash install-xray-node.sh --self-test-warp`。
