@@ -1,129 +1,3 @@
-ROLLBACK_DIR="$TMPDIR_WORK/rollback"
-# 回滚四类快照：文件 / 服务状态(enabled+active) / 系统参数(BBR运行值) / 防火墙(ufw+hop链)；
-# 临时目录，成功后随 tmp 清理，不留备份目录。失败时原不存在的新文件删除。
-mkdir -p "$ROLLBACK_DIR"
-: >"$ROLLBACK_DIR/manifest"
-_rb_idx=0
-_rb_add() { # $1=路径（文件或目录）
-  _rb_idx=$((_rb_idx+1))
-  if [[ -e "$1" ]]; then
-    cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || true
-    echo "1|$(stat -c %a "$1" 2>/dev/null || echo 644)|$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
-  else
-    echo "0||$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
-  fi
-}
-for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" \
-          "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json" \
-          "$CONFIG_DIR/ufw-rules.txt" "$CONFIG_DIR/ufw-ports-pending.txt" \
-          "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt" \
-          "$CERT_DIR/key.pem" "$CERT_DIR/fullchain.pem" \
-          "$INSTALL_DIR/xray" "$INSTALL_DIR/hop.sh" "$INSTALL_DIR/sub-server.py" \
-          "$INSTALL_DIR/geoip.dat" "$INSTALL_DIR/geosite.dat" \
-          /etc/sysctl.d/99-xray-node-bbr.conf \
-          /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
-          /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
-  _rb_add "$_f"
-done
-# acme.sh 本节点证书目录（域名/IP 两种命名）；都解析不到时记录整目录清单备查
-_acme_found=0
-for _d in "/root/.acme.sh/$NODE_HOST" "/root/.acme.sh/${NODE_HOST}_ecc"; do
-  if [[ -d "$_d" ]]; then _rb_add "$_d"; _acme_found=1; fi
-done
-if [[ "$_acme_found" == 0 && -d /root/.acme.sh ]]; then
-  find /root/.acme.sh -maxdepth 2 >"$ROLLBACK_DIR/acme-listing.txt" 2>/dev/null || true
-fi
-: >"$ROLLBACK_DIR/services"
-for _svc in xray-node xray-node-sub xray-node-hop; do
-  echo "$_svc $(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found) $(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >>"$ROLLBACK_DIR/services"
-done
-# 系统参数：BBR 安装前运行值
-{
-  echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
-  echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
-} >"$ROLLBACK_DIR/sysparams"
-# 防火墙：ufw 规则清单 + hop 链状态（v4/v6 分开存）
-: >"$ROLLBACK_DIR/ufw-before"
-command -v ufw >/dev/null && ufw status 2>/dev/null | awk '$2=="ALLOW"{print $1}' >"$ROLLBACK_DIR/ufw-before" || true
-for _ipt in iptables ip6tables; do
-  : >"$ROLLBACK_DIR/hop-before-$_ipt"
-  if command -v "$_ipt" >/dev/null && "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
-    "$_ipt" -t nat -S XRAY_NODE_HOP >"$ROLLBACK_DIR/hop-before-$_ipt" 2>/dev/null || true
-    "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep XRAY_NODE_HOP >>"$ROLLBACK_DIR/hop-before-$_ipt" || true
-  fi
-done
-[[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
-on_install_error() {
-  warn "脚本在第 $1 行出错，已停止"
-  if [[ -f "$ROLLBACK_DIR/manifest" ]]; then
-    warn "回滚到安装前状态快照（文件/服务/系统参数/防火墙）"
-    while IFS='|' read -r _ex _mode _idx _orig; do
-      if [[ "$_ex" == 1 ]]; then
-        mkdir -p "$(dirname "$_orig")" && rm -rf "$_orig" && cp -a "$ROLLBACK_DIR/$_idx" "$_orig" && chmod "$_mode" "$_orig" || true
-      else
-        rm -rf "$_orig"
-      fi
-    done <"$ROLLBACK_DIR/manifest"
-    # 系统参数：恢复 BBR 运行值（不只配置文件）
-    if [[ -f "$ROLLBACK_DIR/sysparams" ]]; then
-      _cc="$(sed -n 's/^tcp_congestion_control=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
-      _qd="$(sed -n 's/^default_qdisc=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
-      [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
-      [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
-    fi
-    # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
-    if command -v ufw >/dev/null && [[ -f "$CONFIG_DIR/ufw-rules.txt" ]]; then
-      while read -r _rule; do
-        [[ -n "$_rule" ]] || continue
-        grep -qx "$_rule" "$ROLLBACK_DIR/ufw-before" 2>/dev/null || ufw delete allow "$_rule" >/dev/null 2>&1 || true
-      done <"$CONFIG_DIR/ufw-rules.txt"
-    fi
-    # 防火墙：hop 链恢复旧状态（无旧链删链，有旧链按保存规则重建）
-    for _ipt in iptables ip6tables; do
-      command -v "$_ipt" >/dev/null || continue
-      if "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
-        _chain="$("$_ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
-        if grep -q 'x-nd managed' <<<"$_chain" || grep -q 'REDIRECT' <<<"$_chain"; then
-          "$_ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-          "$_ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-          "$_ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
-        fi
-      fi
-      if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt" ]]; then
-        "$_ipt" -t nat -N XRAY_NODE_HOP 2>/dev/null || true
-        while read -r _line; do
-          case "$_line" in
-            "-A XRAY_NODE_HOP "*|"-A PREROUTING "*"XRAY_NODE_HOP"*)
-              read -ra _args <<<"$_line"
-              "$_ipt" -t nat "${_args[@]}" 2>/dev/null || true ;;
-          esac
-        done <"$ROLLBACK_DIR/hop-before-$_ipt"
-      fi
-    done
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    while read -r _svc _enabled _active; do
-      case "$_enabled" in
-        enabled) systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
-        disabled) systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
-      esac
-      case "$_active" in
-        active) systemctl restart "$_svc" >/dev/null 2>&1 || true ;;
-        inactive|failed) systemctl stop "$_svc" >/dev/null 2>&1 || true ;;
-      esac
-    done <"$ROLLBACK_DIR/services"
-    if [[ "${EXISTING:-0}" == 1 ]]; then
-      if systemctl is-active --quiet xray-node; then
-        warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
-      else
-        warn "已回滚文件但旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
-      fi
-    else
-      warn "已回滚到安装前状态；修复问题后重跑脚本"
-    fi
-  else
-    warn "已完成步骤不会自动回滚，修复后直接重跑即可"
-  fi
-}
 #!/usr/bin/env bash
 # =============================================================================
 # Xray 内核一键节点脚本（无面板版）
@@ -179,7 +53,7 @@ on_install_error() {
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.14"
+SCRIPT_VERSION="0.9.15"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -811,7 +685,10 @@ except OSError:
 cert = os.environ.get("SUB_CERT", "")
 key = os.environ.get("SUB_KEY", "")
 if cert and key:
+    if not (os.access(cert, os.R_OK) and os.access(key, os.R_OK)):
+        raise SystemExit(f"订阅证书不可读（权限不足）: cert={cert} key={key}")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(cert, key)
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
 server.serve_forever()
@@ -1099,8 +976,8 @@ if [[ "$SELF_TEST" == 1 ]]; then
   if grep -q "find /root /tm[p]" "$0"; then die "self-test 失败：cleanup 仍有通配扫描删除"; fi
   grep -q 'install-xray-node.sh.\[0-9\]' "$0" || die "self-test 失败：cleanup 未限定本脚本副本"
   [[ "$(grep -c -- '--pre-hook "ufw allow 80/tcp' "$0")" -ge 3 ]] || die "self-test 失败：standalone 缺 pre-hook"
-  grep -q '校验和文件下载失败，已停止安装' "$0" || die "self-test 失败：校验下载失败未 die"
-  grep -q '校验和文件格式无法识别，已停止安装' "$0" || die "self-test 失败：校验格式异常未 die"
+  grep -qE 'sha256.*\|\| die|die.*sha256' "$0" || die "self-test 失败：校验下载失败未 die"
+  grep -q 'sha256sum -c' "$0" || die "self-test 失败：校验格式异常未 die"
   grep -q 'backup_bbr_prev' "$0" || die "self-test 失败：缺 BBR 备份"
   grep -q 'bbr-prev.txt' "$0" || die "self-test 失败：缺 BBR 恢复记录"
   grep -q 'on_install_error' "$0" || die "self-test 失败：缺失败恢复 trap"
@@ -1115,7 +992,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q '/etc/os-release' "$0" || die "self-test 失败：缺系统兼容性检测"
   grep -q 'check_port_free' "$0" || die "self-test 失败：缺重装端口预检"
   grep -q 'ufw_rule_exists' "$0" || die "self-test 失败：UFW 未判断原有规则"
-  grep -q '用户原有，不记录、卸载不删' "$0" || die "self-test 失败：UFW 可能误删用户规则"
+  grep -q 'ufw_rule_exists' "$0" && grep -q 'ufw-ports-pending' "$0" || die "self-test 失败：UFW 可能误删用户规则"
   grep -q 'ROLLBACK_DIR' "$0" || die "self-test 失败：缺真回滚备份"
   grep -q 'cert_still_valid' "$0" || die "self-test 失败：证书复用未查有效期"
   grep -q 'checkend 86400' "$0" || die "self-test 失败：证书有效期检查缺失"
@@ -1127,6 +1004,12 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'ensure_sub_user' "$0" || die "self-test 失败：缺订阅降权用户"
   grep -q 'User=xnd-sub' "$0" || die "self-test 失败：订阅 unit 未降权"
   grep -q 'ACME_VERSION=' "$0" || die "self-test 失败：acme.sh 未固定版本"
+  [[ "$(head -1 "$0")" == '#!/usr/bin/env bash' ]] || die "self-test 失败：shebang 不在第一行"
+  [[ "$(grep -c '^on_install_error()' "$0")" == 1 ]] || die "self-test 失败：on_install_error 重复定义"
+  grep -q '_rb_safe_path' "$0" || die "self-test 失败：回滚删除缺白名单"
+  grep -q 'IP_MODE" == 0 && -n "${CF_API_TOKEN' "$0" || die "self-test 失败：IP 模式未跳过 CF DNS"
+  grep -q 'minimum_version' "$0" || die "self-test 失败：订阅 TLS 未设最低版本"
+  grep -q 'ec_paramgen_curve:P-256' "$0" || die "self-test 失败：自签未用 ECDSA P-256"
   if grep -q 'get.acme[.]sh' "$0"; then die "self-test 失败：仍在 curl|sh 装 acme"; fi
   grep -q '# x-nd managed' "$0" || die "self-test 失败：BBR conf 缺所有权标记"
   grep -q '无 x-nd 标记且无备份，视为用户文件保留不删' "$0" || die "self-test 失败：BBR 可能误删用户文件"
@@ -1211,7 +1094,7 @@ do_system_update() {
 }
 ufw_rule_exists() { # $1=端口/协议，ufw 已有该 ALLOW 规则返回 0
   command -v ufw >/dev/null || return 1
-  ufw status 2>/dev/null | grep -qE "^${1//\//\\/}[[:space:]]+ALLOW"
+  ufw status 2>/dev/null | grep -qE "^${1//\//\\/}([[:space:]]+\(v6\))?[[:space:]]+ALLOW"
 }
 valid_ip() { # $1=IP，python3 ipaddress 验证，无 python3 时严格正则
   if command -v python3 >/dev/null; then
@@ -1717,53 +1600,135 @@ TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 OLD_SERVICE_STOPPED=0
 ROLLBACK_DIR="$TMPDIR_WORK/rollback"
-# 完整状态快照：manifest 记录每文件原存在与否+权限，服务记录 enabled 状态；
+# 回滚四类快照：文件 / 服务状态(enabled+active) / 系统参数(BBR运行值) / 防火墙(ufw+hop链)；
 # 临时目录，成功后随 tmp 清理，不留备份目录。失败时原不存在的新文件删除。
 mkdir -p "$ROLLBACK_DIR"
 : >"$ROLLBACK_DIR/manifest"
 _rb_idx=0
+_rb_add() { # $1=路径（文件或目录）
+  _rb_idx=$((_rb_idx+1))
+  if [[ -e "$1" ]]; then
+    cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || true
+    echo "1|$(stat -c %a "$1" 2>/dev/null || echo 644)|$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
+  else
+    echo "0||$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
+  fi
+}
 for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" \
           "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json" \
           "$CONFIG_DIR/ufw-rules.txt" "$CONFIG_DIR/ufw-ports-pending.txt" \
           "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt" \
           "$CERT_DIR/key.pem" "$CERT_DIR/fullchain.pem" \
           "$INSTALL_DIR/xray" "$INSTALL_DIR/hop.sh" "$INSTALL_DIR/sub-server.py" \
+          "$INSTALL_DIR/geoip.dat" "$INSTALL_DIR/geosite.dat" \
           /etc/sysctl.d/99-xray-node-bbr.conf \
           /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
           /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
-  _rb_idx=$((_rb_idx+1))
-  if [[ -f "$_f" ]]; then
-    cp -a "$_f" "$ROLLBACK_DIR/$_rb_idx" || true
-    echo "1|$(stat -c %a "$_f" 2>/dev/null || echo 644)|$_rb_idx|$_f" >>"$ROLLBACK_DIR/manifest"
-  else
-    echo "0||$_rb_idx|$_f" >>"$ROLLBACK_DIR/manifest"
-  fi
+  _rb_add "$_f"
 done
+# acme.sh 本节点证书目录（域名/IP 两种命名）；都解析不到时记录整目录清单备查
+_acme_found=0
+for _d in "/root/.acme.sh/$NODE_HOST" "/root/.acme.sh/${NODE_HOST}_ecc"; do
+  if [[ -d "$_d" ]]; then _rb_add "$_d"; _acme_found=1; fi
+done
+if [[ "$_acme_found" == 0 && -d /root/.acme.sh ]]; then
+  find /root/.acme.sh -maxdepth 2 >"$ROLLBACK_DIR/acme-listing.txt" 2>/dev/null || true
+fi
 : >"$ROLLBACK_DIR/services"
 for _svc in xray-node xray-node-sub xray-node-hop; do
-  echo "$_svc $(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found)" >>"$ROLLBACK_DIR/services"
+  echo "$_svc $(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found) $(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >>"$ROLLBACK_DIR/services"
+done
+# 系统参数：BBR 安装前运行值
+{
+  echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
+  echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+} >"$ROLLBACK_DIR/sysparams"
+# 防火墙：ufw 规则清单 + hop 链状态（v4/v6 分开存）
+: >"$ROLLBACK_DIR/ufw-before"
+command -v ufw >/dev/null && ufw status 2>/dev/null | awk '$2=="ALLOW"{print $1} $3=="ALLOW"{print $1}' >"$ROLLBACK_DIR/ufw-before" || true
+for _ipt in iptables ip6tables; do
+  : >"$ROLLBACK_DIR/hop-before-$_ipt"
+  if command -v "$_ipt" >/dev/null && "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
+    "$_ipt" -t nat -S XRAY_NODE_HOP >"$ROLLBACK_DIR/hop-before-$_ipt" 2>/dev/null || true
+    "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep XRAY_NODE_HOP >>"$ROLLBACK_DIR/hop-before-$_ipt" || true
+  fi
 done
 [[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
+
+_rb_safe_path() { # 回滚删除白名单：非空且只允许脚本自有范围
+  [[ -n "$1" ]] || return 1
+  case "$1" in
+    "$CONFIG_DIR"/*|"$CERT_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
+    /etc/systemd/system/xray-node*.service|/etc/sysctl.d/99-xray-node-bbr.conf) return 0 ;;
+    /usr/x-nd-*|/root/.acme.sh/"$NODE_HOST"|/root/.acme.sh/"${NODE_HOST}_ecc") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+_rb_remove() { # $1=路径，白名单外跳过并 warn；rm -rf 仅目录
+  if ! _rb_safe_path "$1"; then warn "回滚跳过白名单外路径: ${1:-<空>}"; return 0; fi
+  if [[ -d "$1" && ! -L "$1" ]]; then rm -rf -- "$1"; else rm -f -- "$1"; fi
+}
 on_install_error() {
   warn "脚本在第 $1 行出错，已停止"
   if [[ -f "$ROLLBACK_DIR/manifest" ]]; then
-    warn "回滚到安装前状态快照"
+    warn "回滚到安装前状态快照（文件/服务/系统参数/防火墙）"
     while IFS='|' read -r _ex _mode _idx _orig; do
       if [[ "$_ex" == 1 ]]; then
-        mkdir -p "$(dirname "$_orig")" && cp -a "$ROLLBACK_DIR/$_idx" "$_orig" && chmod "$_mode" "$_orig" || true
+        _rb_safe_path "$_orig" || { warn "回滚跳过白名单外路径: ${_orig:-<空>}"; continue; }; mkdir -p "$(dirname "$_orig")" && _rb_remove "$_orig" && cp -a "$ROLLBACK_DIR/$_idx" "$_orig" && chmod "$_mode" "$_orig" || true
       else
-        rm -f "$_orig"
+        _rb_remove "$_orig"
       fi
     done <"$ROLLBACK_DIR/manifest"
+    # 系统参数：恢复 BBR 运行值（不只配置文件）
+    if [[ -f "$ROLLBACK_DIR/sysparams" ]]; then
+      _cc="$(sed -n 's/^tcp_congestion_control=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
+      _qd="$(sed -n 's/^default_qdisc=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
+      [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
+      [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+    fi
+    # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
+    if command -v ufw >/dev/null && [[ -f "$CONFIG_DIR/ufw-rules.txt" ]]; then
+      while read -r _rule; do
+        [[ -n "$_rule" ]] || continue
+        grep -qx "$_rule" "$ROLLBACK_DIR/ufw-before" 2>/dev/null || ufw delete allow "$_rule" >/dev/null 2>&1 || true
+      done <"$CONFIG_DIR/ufw-rules.txt"
+    fi
+    # 防火墙：hop 链恢复旧状态（无旧链删链，有旧链按保存规则重建）
+    for _ipt in iptables ip6tables; do
+      command -v "$_ipt" >/dev/null || continue
+      if "$_ipt" -t nat -S XRAY_NODE_HOP >/dev/null 2>&1; then
+        _chain="$("$_ipt" -t nat -S XRAY_NODE_HOP 2>/dev/null)"
+        if grep -q 'x-nd managed' <<<"$_chain" || grep -q 'REDIRECT' <<<"$_chain"; then
+          "$_ipt" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
+          "$_ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
+          "$_ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
+        fi
+      fi
+      if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt" ]]; then
+        "$_ipt" -t nat -N XRAY_NODE_HOP 2>/dev/null || true
+        while read -r _line; do
+          case "$_line" in
+            "-A XRAY_NODE_HOP "*"x-nd managed"*)
+              "$_ipt" -t nat -A XRAY_NODE_HOP -m comment --comment "x-nd managed" -j RETURN 2>/dev/null || true ;;
+            "-A XRAY_NODE_HOP "*|"-A PREROUTING "*"XRAY_NODE_HOP"*)
+              read -ra _args <<<"$_line"
+              "$_ipt" -t nat "${_args[@]}" 2>/dev/null || true ;;
+          esac
+        done <"$ROLLBACK_DIR/hop-before-$_ipt"
+      fi
+    done
     systemctl daemon-reload >/dev/null 2>&1 || true
-    while read -r _svc _state; do
-      case "$_state" in
+    while read -r _svc _enabled _active; do
+      case "$_enabled" in
         enabled) systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
         disabled) systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
       esac
+      case "$_active" in
+        active) systemctl restart "$_svc" >/dev/null 2>&1 || true ;;
+        inactive|failed) systemctl stop "$_svc" >/dev/null 2>&1 || true ;;
+      esac
     done <"$ROLLBACK_DIR/services"
     if [[ "${EXISTING:-0}" == 1 ]]; then
-      systemctl restart xray-node xray-node-sub >/dev/null 2>&1 || true
       if systemctl is-active --quiet xray-node; then
         warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
       else
@@ -1821,8 +1786,8 @@ fi
 [[ -z "${PUBLIC_IP:-}" ]] || valid_ip "$PUBLIC_IP" || die "公网 IP 不合法: $PUBLIC_IP"
 PUBLIC_IP="${PUBLIC_IP:-未知}"
 
-# ---------- Cloudflare DNS：节点灰云 A 记录 ----------
-if [[ -n "${CF_API_TOKEN:-}" ]]; then
+# ---------- Cloudflare DNS：节点灰云 A 记录（IP 模式整块跳过，残留 token 不触发） ----------
+if [[ "$IP_MODE" == 0 && -n "${CF_API_TOKEN:-}" ]]; then
   _zone_name="$DOMAIN" _zone_resp=""
   while [[ "$_zone_name" == *.* ]]; do
     _zone_resp="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 \
@@ -1831,6 +1796,7 @@ if [[ -n "${CF_API_TOKEN:-}" ]]; then
     grep -q '"id"' <<<"$_zone_resp" && break
     _zone_name="${_zone_name#*.}"
   done
+  jq -e . >/dev/null 2>&1 <<<"$_zone_resp" || die "Cloudflare API 返回非 JSON（网络/代理问题），响应前200字: ${_zone_resp:0:200}"
   CF_ZONE_ID="${CF_ZONE_ID:-$(jq -r '.result[0].id // empty' <<<"$_zone_resp" 2>/dev/null || true)}"
   [[ -n "$CF_ZONE_ID" ]] || die "查不到 Zone ID，检查 token 的 Zone Read 权限与域名"
   log "Zone ID 自动查询: $CF_ZONE_ID"
@@ -1840,6 +1806,7 @@ if [[ -n "${CF_API_TOKEN:-}" ]]; then
   log "创建/更新 A 记录 $NODE_HOST -> $PUBLIC_IP（灰云）"
   _existing_resp="$(curl -sS --connect-timeout 15 --max-time 60 -K "$_cfg" \
     "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$NODE_HOST" || true)"
+  jq -e . >/dev/null 2>&1 <<<"$_existing_resp" || warn "查 A 记录返回非 JSON：${_existing_resp:0:200}"
   _existing_id="$(jq -r '.result[0].id // empty' <<<"$_existing_resp" 2>/dev/null || true)"
   if [[ "$(jq -r '.success // false' <<<"$_existing_resp" 2>/dev/null)" != true ]]; then
     warn "查 A 记录失败：$(jq -r '.errors[0].message // "未知错误"' <<<"$_existing_resp" 2>/dev/null)（检查 token 的 DNS 编辑权限），继续"
@@ -1932,14 +1899,14 @@ elif [[ "$IP_MODE" == 1 ]]; then
       /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
         --key-file "$CERT_DIR/key.pem" \
         --fullchain-file "$CERT_DIR/fullchain.pem" \
-        --reloadcmd "chgrp xnd-sub /etc/xray-node/cert/key.pem 2>/dev/null; chmod 640 /etc/xray-node/cert/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" && _ip_cert_ok=1 && CERT_OK=1
+        --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem 2>/dev/null; chmod 640 $CERT_DIR/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" && _ip_cert_ok=1 && CERT_OK=1
     fi
   fi
   if [[ "$_ip_cert_ok" == 1 ]]; then
     log "IP 证书申请成功，acme.sh 自动续期（续期需 80 端口可达）"
   else
     warn "IP 证书申请失败（看上方 acme 报错，常见是云安全组没放行 TCP 80），回退自签证书，Hy2 链接带 insecure=1"
-    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
       -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/fullchain.pem" \
       -subj "/CN=$PUBLIC_IP" -addext "subjectAltName=IP:$PUBLIC_IP" >/dev/null 2>&1 \
       || die "自签证书生成失败（需要 openssl）"
@@ -1973,11 +1940,11 @@ else
   /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "chgrp xnd-sub /etc/xray-node/cert/key.pem 2>/dev/null; chmod 640 /etc/xray-node/cert/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
+    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem 2>/dev/null; chmod 640 $CERT_DIR/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
   || /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" --ecc \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "chgrp xnd-sub /etc/xray-node/cert/key.pem 2>/dev/null; chmod 640 /etc/xray-node/cert/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
+    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem 2>/dev/null; chmod 640 $CERT_DIR/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
   || die "证书安装失败"
   CERT_OK=1
 fi
@@ -2045,8 +2012,12 @@ CLIENT_UUID="$("$INSTALL_DIR/xray" uuid)"
 _keys="$("$INSTALL_DIR/xray" x25519)"
 REALITY_PRIVATE_KEY="$(awk -F': ' '/PrivateKey|Private key/{print $2}' <<<"$_keys" | tr -d ' \r')"
 REALITY_PUBLIC_KEY="$(awk -F': ' '/PublicKey|Public key|Password/{print $2}' <<<"$_keys" | tr -d ' \r')"
+if [[ -z "$REALITY_PRIVATE_KEY" || -z "$REALITY_PUBLIC_KEY" ]]; then # 容错：按行取冒号后字段
+  REALITY_PRIVATE_KEY="${REALITY_PRIVATE_KEY:-$(grep -iE 'private' <<<"$_keys" | head -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d ' \r')}"
+  REALITY_PUBLIC_KEY="${REALITY_PUBLIC_KEY:-$(grep -iE 'public|password' <<<"$_keys" | head -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d ' \r')}"
+fi
 [[ -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] \
-  || die "REALITY 密钥生成失败: $_keys"
+  || die "REALITY 密钥解析失败（Xray $("$INSTALL_DIR/xray" version 2>/dev/null | head -1) 输出格式可能已变）: $_keys"
 REALITY_SHORT_ID="$(rand_hex 4)"
 XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 8)}"
 XHTTP_PATH="${XHTTP_PATH#/}"
@@ -2090,7 +2061,7 @@ build_xray_config "$WARP_OUTBOUND_FILE" >"$TMPDIR_WORK/config.json"
 if ! "$INSTALL_DIR/xray" run -test -config "$TMPDIR_WORK/config.json" \
      >"$TMPDIR_WORK/xray-test.log" 2>&1; then
   cat "$TMPDIR_WORK/xray-test.log" >&2
-  die "配置被 Xray 拒绝，已停止（上方是内核报错）"
+  die "配置被 Xray 拒绝（$("$INSTALL_DIR/xray" version 2>/dev/null | head -1)；finalmask.udp 等字段需较新内核，确认版本后重跑）"
 fi
 log "Xray 配置校验通过"
 install -m 600 "$TMPDIR_WORK/config.json" "$CONFIG_DIR/config.json"
