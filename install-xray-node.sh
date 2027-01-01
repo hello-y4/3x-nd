@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.5"
+SCRIPT_VERSION="0.9.6"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -1476,7 +1476,7 @@ REALITY_PRIVATE_KEY="$(awk -F': ' '/PrivateKey|Private key/{print $2}' <<<"$_key
 REALITY_PUBLIC_KEY="$(awk -F': ' '/PublicKey|Public key|Password/{print $2}' <<<"$_keys" | tr -d ' \r')"
 [[ -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] \
   || die "REALITY 密钥生成失败: $_keys"
-REALITY_SHORT_ID="$(rand_hex 1)"
+REALITY_SHORT_ID="$(rand_hex 4)"
 XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 8)}"
 XHTTP_PATH="${XHTTP_PATH#/}"
 SPIDER_X="$(rand_alnum 8)"
