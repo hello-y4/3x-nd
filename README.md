@@ -37,4 +37,4 @@ xnode log      # 查看节点日志
 xnode status   # 查看服务状态
 ```
 
-可选环境变量：`XHTTP_PATH`（XHTTP 路径，默认根路径）、`WARP_ENDPOINT`（WARP 端点 IP）、`UPDATE_MODE=on`（安装前系统升级）。
+可选环境变量：`XHTTP_PATH`（XHTTP 路径，默认随机 8 位）、`WARP_ENDPOINT`（WARP 端点 IP）、`UPDATE_MODE=on`（安装前系统升级）。

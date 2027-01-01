@@ -31,7 +31,7 @@
 #   HY2_HOPPING   Hy2 端口跳跃 on | off，默认 off
 #   HY2_HOP_RANGE 跳跃端口段，默认 20000-30000（不能包含 HY2_PORT）
 #   HY2_HOP_INTERVAL 跳跃间隔秒数，默认 30（写入 Clash hop-interval）
-#   XHTTP_PATH    XHTTP 路径（不带 /），默认空=根路径 /（与面板生成一致）
+#   XHTTP_PATH    XHTTP 路径（不带 /），默认随机 8 位
 #   WARP_ENDPOINT WARP MASQUE 端点 IP，默认注册返回的端点
 #   UPDATE_MODE   on 时安装前 apt-get upgrade，默认 off（菜单可手动更新）
 #   REALITY_SNI   只填 SNI 域名，目标自动识别为 域名:443（填 域名:端口 可改目标端口）
@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.0"
+SCRIPT_VERSION="0.9.1"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -1301,7 +1301,7 @@ REALITY_PUBLIC_KEY="$(awk -F': ' '/PublicKey|Public key|Password/{print $2}' <<<
 [[ -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] \
   || die "REALITY 密钥生成失败: $_keys"
 REALITY_SHORT_ID="$(rand_hex 1)"
-XHTTP_PATH="${XHTTP_PATH:-}"
+XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 8)}"
 XHTTP_PATH="${XHTTP_PATH#/}"
 SPIDER_X="$(rand_alnum 8)"
 # VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
