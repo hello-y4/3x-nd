@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.12"
+SCRIPT_VERSION="0.9.13"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -734,9 +734,12 @@ for IPT in iptables ip6tables; do
   "$IPT" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
 HOP_EOF
   if [[ "$1" == on ]]; then
-    printf '  "$IPT" -t nat -N XRAY_NODE_HOP\n'
-    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -p udp --dport %s -j REDIRECT --to-ports %s\n' "${2/-/:}" "$3"
-    printf '  "$IPT" -t nat -A PREROUTING -p udp -j XRAY_NODE_HOP\n'
+    printf '  if [[ "$IPT" == ip6tables ]] && ! "$IPT" -t nat -L >/dev/null 2>&1; then continue; fi\n'
+    printf '  "$IPT" -t nat -N XRAY_NODE_HOP || exit 1\n'
+    printf '  "$IPT" -t nat -A XRAY_NODE_HOP -p udp --dport %s -j REDIRECT --to-ports %s || exit 1\n' "${2/-/:}" "$3"
+    printf '  "$IPT" -t nat -A PREROUTING -p udp -j XRAY_NODE_HOP || exit 1\n'
+    printf '  "$IPT" -t nat -S XRAY_NODE_HOP 2>/dev/null | grep -q REDIRECT || exit 1\n'
+    printf '  "$IPT" -t nat -S PREROUTING 2>/dev/null | grep -q XRAY_NODE_HOP || exit 1\n'
   fi
   printf 'done\nexit 0\n'
 }
@@ -922,7 +925,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'bbr-prev.txt' "$0" || die "self-test 失败：缺 BBR 恢复记录"
   grep -q 'on_install_error' "$0" || die "self-test 失败：缺失败恢复 trap"
   grep -q 'OLD_SERVICE_STOPPED=1' "$0" || die "self-test 失败：未标记旧服务已停"
-  grep -q 'ufw 未启用，防火墙规则已记录' "$0" || die "self-test 失败：ufw 未启用时未记录规则"
+  grep -q 'ufw-ports-pending' "$0" || die "self-test 失败：ufw 未启用时未写 pending 清单"
   grep -q 'BBR_MODE="${BBR_MODE:-on}"' "$0" || die "self-test 失败：BBR_MODE 仍硬编码"
   grep -q '_rate_ok' "$0" || die "self-test 失败：订阅服务缺限速"
   grep -q 'Semaphore(32)' "$0" || die "self-test 失败：订阅服务缺并发上限"
@@ -945,6 +948,12 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'User=xnd-sub' "$0" || die "self-test 失败：订阅 unit 未降权"
   grep -q 'ACME_VERSION=' "$0" || die "self-test 失败：acme.sh 未固定版本"
   if grep -q 'get.acme[.]sh' "$0"; then die "self-test 失败：仍在 curl|sh 装 acme"; fi
+  grep -q '# x-nd managed' "$0" || die "self-test 失败：BBR conf 缺所有权标记"
+  grep -q '无 x-nd 标记且无备份，视为用户文件保留不删' "$0" || die "self-test 失败：BBR 可能误删用户文件"
+  grep -q 'rollback/manifest\|ROLLBACK_DIR/manifest' "$0" || die "self-test 失败：回滚缺 manifest"
+  grep -q 'warp-reg.json' "$0" || die "self-test 失败：回滚未含 warp 注册"
+  grep -q 'grep -q REDIRECT || exit 1' "$0" || die "self-test 失败：hop 未验证 REDIRECT"
+  grep -q '首次失败非该源造成' "$0" || die "self-test 失败：apt 源未恢复验证"
   log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1030,8 +1039,9 @@ cert_still_valid() { # $1=证书文件，剩余有效期 >1 天返回 0
 backup_bbr_prev() { # 首次写 BBR 配置前保存原拥塞控制/qdisc，卸载时恢复
   mkdir -p /etc/xray-node
   # 原有同名 sysctl 文件若非脚本生成，先备份内容（卸载时还原）
+  # 所有权只认首行标记，不按内容推断；无标记同名文件视为用户文件先备份
   if [[ -f /etc/sysctl.d/99-xray-node-bbr.conf && ! -f /etc/xray-node/bbr-conf-orig.txt ]] \
-     && ! grep -qx 'net.ipv4.tcp_congestion_control = bbr' /etc/sysctl.d/99-xray-node-bbr.conf; then
+     && [[ "$(head -1 /etc/sysctl.d/99-xray-node-bbr.conf)" != "# x-nd managed" ]]; then
     cp -a /etc/sysctl.d/99-xray-node-bbr.conf /etc/xray-node/bbr-conf-orig.txt
   fi
   [[ -f /etc/xray-node/bbr-prev.txt ]] && return 0
@@ -1040,13 +1050,18 @@ backup_bbr_prev() { # 首次写 BBR 配置前保存原拥塞控制/qdisc，卸�
     echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
   } >/etc/xray-node/bbr-prev.txt
 }
-restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无记录不强行改系统参数
-  rm -f /etc/sysctl.d/99-xray-node-bbr.conf
+restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无标记无备份的用户文件不删
   if [[ -f /etc/xray-node/bbr-conf-orig.txt ]]; then
+    rm -f /etc/sysctl.d/99-xray-node-bbr.conf
     cp -a /etc/xray-node/bbr-conf-orig.txt /etc/sysctl.d/99-xray-node-bbr.conf
     rm -f /etc/xray-node/bbr-conf-orig.txt
     sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || true
     log "已还原原有 sysctl 配置文件 99-xray-node-bbr.conf"
+  elif [[ -f /etc/sysctl.d/99-xray-node-bbr.conf ]] \
+       && [[ "$(head -1 /etc/sysctl.d/99-xray-node-bbr.conf)" == "# x-nd managed" ]]; then
+    rm -f /etc/sysctl.d/99-xray-node-bbr.conf
+  elif [[ -f /etc/sysctl.d/99-xray-node-bbr.conf ]]; then
+    log "99-xray-node-bbr.conf 无 x-nd 标记且无备份，视为用户文件保留不删"
   fi
   if [[ -f /etc/xray-node/bbr-prev.txt ]]; then
     local _cc _qd
@@ -1064,6 +1079,7 @@ do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
   backup_bbr_prev
   cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
+# x-nd managed
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
@@ -1108,7 +1124,8 @@ except Exception:
     pass
 PYEOF
     fi
-    log "ufw 放行规则已清理"
+    rm -f /etc/xray-node/ufw-ports-pending.txt
+    log "ufw 放行规则已清理（仅脚本新建；pending 参考清单不删规则）"
   fi
   rm -rf /usr/local/xray-node /etc/xray-node
   rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml /usr/local/bin/xnode
@@ -1501,31 +1518,60 @@ TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 OLD_SERVICE_STOPPED=0
 ROLLBACK_DIR="$TMPDIR_WORK/rollback"
-if [[ "$EXISTING" == 1 ]]; then
-  # 真回滚备份：临时目录，成功后随 tmp 清理，不留备份目录
-  mkdir -p "$ROLLBACK_DIR"
-  for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$INSTALL_DIR/xray" \
-            /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
-            /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
-    [[ -f "$_f" ]] && cp -a "$_f" "$ROLLBACK_DIR/$(echo "$_f" | tr '/' '_')" || true
-  done
-  log "已备份旧配置/二进制/服务文件到临时目录（失败自动回滚，成功自动清理）"
-fi
+# 完整状态快照：manifest 记录每文件原存在与否+权限，服务记录 enabled 状态；
+# 临时目录，成功后随 tmp 清理，不留备份目录。失败时原不存在的新文件删除。
+mkdir -p "$ROLLBACK_DIR"
+: >"$ROLLBACK_DIR/manifest"
+_rb_idx=0
+for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" \
+          "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json" \
+          "$CONFIG_DIR/ufw-rules.txt" "$CONFIG_DIR/ufw-ports-pending.txt" \
+          "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt" \
+          "$CERT_DIR/key.pem" "$CERT_DIR/fullchain.pem" \
+          "$INSTALL_DIR/xray" "$INSTALL_DIR/hop.sh" "$INSTALL_DIR/sub-server.py" \
+          /etc/sysctl.d/99-xray-node-bbr.conf \
+          /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
+          /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
+  _rb_idx=$((_rb_idx+1))
+  if [[ -f "$_f" ]]; then
+    cp -a "$_f" "$ROLLBACK_DIR/$_rb_idx" || true
+    echo "1|$(stat -c %a "$_f" 2>/dev/null || echo 644)|$_rb_idx|$_f" >>"$ROLLBACK_DIR/manifest"
+  else
+    echo "0||$_rb_idx|$_f" >>"$ROLLBACK_DIR/manifest"
+  fi
+done
+: >"$ROLLBACK_DIR/services"
+for _svc in xray-node xray-node-sub xray-node-hop; do
+  echo "$_svc $(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found)" >>"$ROLLBACK_DIR/services"
+done
+[[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
 on_install_error() {
   warn "脚本在第 $1 行出错，已停止"
-  if [[ "${EXISTING:-0}" == 1 && -d "$ROLLBACK_DIR" ]]; then
-    warn "回滚旧配置/二进制/服务文件并恢复旧服务"
-    for _b in "$ROLLBACK_DIR"/*; do
-      [[ -f "$_b" ]] || continue
-      _orig="$(basename "$_b" | tr '_' '/')"
-      mkdir -p "$(dirname "$_orig")" && cp -a "$_b" "$_orig" || true
-    done
+  if [[ -f "$ROLLBACK_DIR/manifest" ]]; then
+    warn "回滚到安装前状态快照"
+    while IFS='|' read -r _ex _mode _idx _orig; do
+      if [[ "$_ex" == 1 ]]; then
+        mkdir -p "$(dirname "$_orig")" && cp -a "$ROLLBACK_DIR/$_idx" "$_orig" && chmod "$_mode" "$_orig" || true
+      else
+        rm -f "$_orig"
+      fi
+    done <"$ROLLBACK_DIR/manifest"
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl restart xray-node xray-node-sub >/dev/null 2>&1 || true
-    if systemctl is-active --quiet xray-node; then
-      warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
+    while read -r _svc _state; do
+      case "$_state" in
+        enabled) systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
+        disabled) systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
+      esac
+    done <"$ROLLBACK_DIR/services"
+    if [[ "${EXISTING:-0}" == 1 ]]; then
+      systemctl restart xray-node xray-node-sub >/dev/null 2>&1 || true
+      if systemctl is-active --quiet xray-node; then
+        warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
+      else
+        warn "已回滚文件但旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
+      fi
     else
-      warn "已回滚文件但旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
+      warn "已回滚到安装前状态；修复问题后重跑脚本"
     fi
   else
     warn "已完成步骤不会自动回滚，修复后直接重跑即可"
@@ -1542,7 +1588,15 @@ if ! apt-get update -y; then
     warn "apt update 失败，临时禁用 cloudflared 源（备份）后重试"
     mv /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-xnd
     if apt-get update -y; then
-      warn "cloudflared 源已禁用，备份在 /etc/apt/sources.list.d/cloudflared.list.bak-xnd（需要时改回）"
+      # 不长期静默禁用：恢复原源再验证，成功说明非该源问题
+      mv /etc/apt/sources.list.d/cloudflared.list.bak-xnd /etc/apt/sources.list.d/cloudflared.list
+      if apt-get update -y; then
+        log "恢复 cloudflared 源后 apt update 正常，首次失败非该源造成，已保留原源"
+      else
+        mv /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-xnd
+        apt-get update -y || true
+        warn "cloudflared 源确有问题，已禁用，备份在 /etc/apt/sources.list.d/cloudflared.list.bak-xnd，修复后改回"
+      fi
     else
       mv /etc/apt/sources.list.d/cloudflared.list.bak-xnd /etc/apt/sources.list.d/cloudflared.list
       die "apt update 仍失败，已恢复 cloudflared 源；检查其他软件源/网络后重跑"
@@ -1741,6 +1795,7 @@ fi
 if [[ "${BBR_MODE:-on}" == on ]]; then
   backup_bbr_prev
   cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
+# x-nd managed
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
@@ -1878,24 +1933,30 @@ _candidates=""
 [[ "${ACME_STANDALONE:-0}" == 1 ]] && _candidates="$_candidates 80/tcp"
 _ufw_active=0
 command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active" && _ufw_active=1
-{
-  [[ -n "$_old_rules" ]] && printf '%s\n' "$_old_rules"
-  for _rule in $_candidates; do
-    if [[ "$_ufw_active" == 1 ]] && ufw_rule_exists "$_rule" \
-       && ! grep -qx "$_rule" <<<"$_old_rules"; then
-      log "ufw 已有 $_rule 放行规则（用户原有，不记录、卸载不删）"
-      continue
-    fi
-    echo "$_rule"
-  done
-} | sort -u >"$CONFIG_DIR/ufw-rules.txt.tmp" && mv "$CONFIG_DIR/ufw-rules.txt.tmp" "$CONFIG_DIR/ufw-rules.txt" || true
 if [[ "$_ufw_active" == 1 ]]; then
+  {
+    [[ -n "$_old_rules" ]] && printf '%s\n' "$_old_rules"
+    for _rule in $_candidates; do
+      if ufw_rule_exists "$_rule" && ! grep -qx "$_rule" <<<"$_old_rules"; then
+        log "ufw 已有 $_rule 放行规则（用户原有，不记录、卸载不删）"
+        continue
+      fi
+      echo "$_rule"
+    done
+  } | sort -u >"$CONFIG_DIR/ufw-rules.txt.tmp" && mv "$CONFIG_DIR/ufw-rules.txt.tmp" "$CONFIG_DIR/ufw-rules.txt" || true
   while read -r _rule; do
     [[ -n "$_rule" ]] && ufw allow "$_rule" >/dev/null 2>&1 || true
   done <"$CONFIG_DIR/ufw-rules.txt"
+  rm -f "$CONFIG_DIR/ufw-ports-pending.txt"
   log "ufw 已放行节点端口"
 else
-  log "ufw 未启用，防火墙规则已记录到 $CONFIG_DIR/ufw-rules.txt（启用 ufw 后需放行其中端口）"
+  # 未启用：没有真正创建规则，端口只写参考清单，卸载不据此删规则
+  {
+    [[ -f "$CONFIG_DIR/ufw-ports-pending.txt" ]] && cat "$CONFIG_DIR/ufw-ports-pending.txt"
+    for _rule in $_candidates; do echo "$_rule"; done
+  } | sort -u >"$CONFIG_DIR/ufw-ports-pending.txt.tmp" \
+    && mv "$CONFIG_DIR/ufw-ports-pending.txt.tmp" "$CONFIG_DIR/ufw-ports-pending.txt" || true
+  log "ufw 未启用，待放行端口已记录到 $CONFIG_DIR/ufw-ports-pending.txt（参考清单，启用 ufw 后手动放行；卸载不删其中规则）"
 fi
 
 # ---------- 汇总与订阅打印 ----------
