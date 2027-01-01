@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.8"
+SCRIPT_VERSION="0.9.9"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -547,7 +547,8 @@ YAML
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
-import os, socket, ssl
+import os, socket, ssl, threading, time
+from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ["SUB_PORT"])
@@ -556,12 +557,44 @@ ROUTES = {
     "/" + os.environ["CLASH_SUB_PATH"]: (os.environ["CLASH_SERVE_FILE"], "text/yaml; charset=utf-8"),
 }
 
+MAX_BODY = 5 * 1024 * 1024
+RATE_LIMIT = 60
+_sem = threading.Semaphore(32)
+_hits = defaultdict(deque)
+_hits_lock = threading.Lock()
+
+def _rate_ok(ip):
+    now = time.time()
+    with _hits_lock:
+        q = _hits[ip]
+        while q and q[0] <= now - 60:
+            q.popleft()
+        if len(q) >= RATE_LIMIT:
+            return False
+        q.append(now)
+        return True
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "nginx"
     sys_version = ""
     def version_string(self):
         return "nginx"
     def _serve(self, head_only=False):
+        if not _sem.acquire(blocking=False):
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            self._serve_inner(head_only)
+        finally:
+            _sem.release()
+    def _serve_inner(self, head_only=False):
+        if not _rate_ok(self.client_address[0]):
+            self.send_response(429)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         route = ROUTES.get(self.path.split("?", 1)[0])
         if route is None:
             self.send_response(404)
@@ -569,8 +602,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         try:
+            if os.path.getsize(route[0]) > MAX_BODY:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             with open(route[0], "rb") as f:
-                body = f.read()
+                body = f.read(MAX_BODY + 1)
+            if len(body) > MAX_BODY:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         except OSError:
             self.send_response(500)
             self.send_header("Content-Length", "0")
@@ -816,7 +859,15 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'on_install_error' "$0" || die "self-test 失败：缺失败恢复 trap"
   grep -q 'OLD_SERVICE_STOPPED=1' "$0" || die "self-test 失败：未标记旧服务已停"
   grep -q 'ufw 未启用，防火墙规则已记录' "$0" || die "self-test 失败：ufw 未启用时未记录规则"
-  log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录）"
+  grep -q 'BBR_MODE="${BBR_MODE:-on}"' "$0" || die "self-test 失败：BBR_MODE 仍硬编码"
+  grep -q '_rate_ok' "$0" || die "self-test 失败：订阅服务缺限速"
+  grep -q 'Semaphore(32)' "$0" || die "self-test 失败：订阅服务缺并发上限"
+  grep -q 'MAX_BODY' "$0" || die "self-test 失败：订阅服务缺响应大小上限"
+  grep -q 'ProtectSystem=strict' "$0" || die "self-test 失败：订阅服务缺 systemd 沙箱"
+  grep -q 'NoNewPrivileges=yes' "$0" || die "self-test 失败：订阅服务缺 NoNewPrivileges"
+  grep -q '/etc/os-release' "$0" || die "self-test 失败：缺系统兼容性检测"
+  grep -q 'check_port_free' "$0" || die "self-test 失败：缺重装端口预检"
+  log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1133,7 +1184,7 @@ else
 fi
 prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
-BBR_MODE="on"
+BBR_MODE="${BBR_MODE:-on}"
 VLESS_ENC_MODE="on"
 prompt_yn SUB_MODE "订阅短链" "开启（自定义端口+路径）" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
@@ -1266,6 +1317,12 @@ fi
 
 # ---------- 预检 ----------
 [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+_os_id="$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1)"
+case "$_os_id" in
+  debian|ubuntu) ;;
+  *) die "不支持的系统: ${_os_id:-未知}（仅支持 Debian/Ubuntu）" ;;
+esac
+command -v systemctl >/dev/null || die "未检测到 systemd（systemctl），不支持此环境"
 command -v apt-get >/dev/null || die "本脚本只支持 Debian/Ubuntu（apt）"
 case "$(uname -m)" in
   x86_64) XRAY_ARCH="64" ;;
@@ -1282,12 +1339,44 @@ fi
 port_busy() { # $1=tcp|udp $2=端口
   ss -"${1:0:1}ln" 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$2\$"
 }
-if [[ "$EXISTING" == 0 ]]; then
-  command -v ss >/dev/null || apt-get install -y iproute2 >/dev/null
-  if [[ "$NEED_XHTTP" == 1 ]] && port_busy tcp "$XHTTP_PORT"; then die "TCP $XHTTP_PORT 已被占用"; fi
-  if [[ "$NEED_HY2" == 1 ]] && port_busy udp "$HY2_PORT"; then die "UDP $HY2_PORT 已被占用"; fi
-  if [[ "$SUB_MODE" == on ]] && port_busy tcp "$SUB_PORT"; then die "订阅端口 TCP $SUB_PORT 已被占用"; fi
+# 旧安装自己的端口（重装时占用不算冲突）：config.json inbounds + 旧订阅端口
+OLD_TCP_PORTS=""; OLD_UDP_PORTS=""
+if [[ "$EXISTING" == 1 ]]; then
+  if command -v python3 >/dev/null && [[ -f "$CONFIG_DIR/config.json" ]]; then
+    while read -r _proto _port; do
+      [[ "$_proto" == udp ]] && OLD_UDP_PORTS="$OLD_UDP_PORTS $_port" || OLD_TCP_PORTS="$OLD_TCP_PORTS $_port"
+    done < <(python3 - "$CONFIG_DIR/config.json" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+    for ib in cfg.get("inbounds", []):
+        print("udp" if ib.get("protocol") == "hysteria" else "tcp", ib["port"])
+except Exception:
+    pass
+PYEOF
+)
+  elif [[ -f "$CONFIG_DIR/config.json" ]]; then
+    for _port in $(grep -oE '"port":[[:space:]]*[0-9]+' "$CONFIG_DIR/config.json" | grep -oE '[0-9]+' || true); do
+      OLD_TCP_PORTS="$OLD_TCP_PORTS $_port"; OLD_UDP_PORTS="$OLD_UDP_PORTS $_port"
+    done
+  fi
+  _old_sub="$(sed -n 's/^SUB_PORT=//p' "$CONFIG_DIR/sub.env" 2>/dev/null | head -1)"
+  [[ -z "$_old_sub" ]] && _old_sub="$(grep -oE 'SUB_PORT=[0-9]+' /etc/systemd/system/xray-node-sub.service 2>/dev/null | head -1 | cut -d= -f2)"
+  [[ -n "$_old_sub" ]] && OLD_TCP_PORTS="$OLD_TCP_PORTS $_old_sub"
 fi
+check_port_free() { # $1=tcp|udp $2=端口 $3=名称
+  port_busy "$1" "$2" || return 0
+  local _old=" $OLD_TCP_PORTS "; [[ "$1" == udp ]] && _old=" $OLD_UDP_PORTS "
+  if [[ "$EXISTING" == 1 && "$_old" == *" $2 "* ]]; then
+    log "$3 $1/$2 为旧安装端口，重装复用"
+    return 0
+  fi
+  die "$3 ${1^^} $2 已被其他程序占用，换个端口或先停掉占用程序"
+}
+command -v ss >/dev/null || apt-get install -y iproute2 >/dev/null
+[[ "$NEED_XHTTP" == 1 ]] && check_port_free tcp "$XHTTP_PORT" "XHTTP 端口"
+[[ "$NEED_HY2" == 1 ]] && check_port_free udp "$HY2_PORT" "Hy2 端口"
+[[ "$SUB_MODE" == on ]] && check_port_free tcp "$SUB_PORT" "订阅端口"
 
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
@@ -1700,6 +1789,11 @@ Type=simple
 User=root
 EnvironmentFile=$CONFIG_DIR/sub.env
 ExecStart=/usr/bin/python3 $INSTALL_DIR/sub-server.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=yes
+ReadOnlyPaths=$CONFIG_DIR $INSTALL_DIR
 Restart=on-failure
 RestartSec=5
 
@@ -1731,13 +1825,22 @@ else
   systemctl stop xray-node-sub >/dev/null 2>&1 || true
   systemctl disable xray-node-sub >/dev/null 2>&1 || true
 fi
-# 装完自检：节点端口监听
+# 装完验证：端口监听 + 订阅短链本机 200，逐项 warn 明示
 SELF_CHECK=""
-if [[ "$NEED_XHTTP" == 1 ]]; then
-  ss -tln 2>/dev/null | grep -q ":$XHTTP_PORT " && SELF_CHECK="XHTTP TCP $XHTTP_PORT 监听正常" || SELF_CHECK="XHTTP TCP $XHTTP_PORT 未监听，查 journalctl -u xray-node"
-fi
-if [[ "$NEED_HY2" == 1 ]]; then
-  ss -uln 2>/dev/null | grep -q ":$HY2_PORT " && SELF_CHECK="$SELF_CHECK；Hy2 UDP $HY2_PORT 监听正常" || SELF_CHECK="$SELF_CHECK；Hy2 UDP $HY2_PORT 未监听"
+_verify() { # $1=说明 $2...=命令
+  local _desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    SELF_CHECK="${SELF_CHECK:+$SELF_CHECK；}$_desc 正常"
+  else
+    SELF_CHECK="${SELF_CHECK:+$SELF_CHECK；}$_desc 异常"
+    warn "装完验证失败：$_desc"
+  fi
+}
+[[ "$NEED_XHTTP" == 1 ]] && _verify "XHTTP TCP $XHTTP_PORT 监听" bash -c "ss -tln 2>/dev/null | grep -q ':$XHTTP_PORT '"
+[[ "$NEED_HY2" == 1 ]] && _verify "Hy2 UDP $HY2_PORT 监听" bash -c "ss -uln 2>/dev/null | grep -q ':$HY2_PORT '"
+if [[ "$SUB_MODE" == on ]]; then
+  _verify "订阅 TCP $SUB_PORT 监听" bash -c "ss -tln 2>/dev/null | grep -q ':$SUB_PORT '"
+  _verify "订阅短链本机访问" curl -k -fsS --max-time 5 -o /dev/null "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$SUB_PATH"
 fi
 log "自检：$SELF_CHECK"
 umask 077
