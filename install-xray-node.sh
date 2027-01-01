@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.7"
+SCRIPT_VERSION="0.9.8"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -75,8 +75,7 @@ die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 # 安装成功后清理残余：临时目录/下载文件、wget 副本、旧备份目录（不动汇总/Clash/证书/配置）
 cleanup_residuals() {
   [[ -n "${TMPDIR_WORK:-}" ]] && rm -rf "$TMPDIR_WORK"
-  rm -f /tmp/install-xray-node.sh
-  find /root /tmp -maxdepth 1 -type f \( -name '*.sh.[0-9]*' -o -name '*.tar.gz.[0-9]*' -o -name '*.zip.[0-9]*' -o -name '*.deb.[0-9]*' \) -delete 2>/dev/null || true
+  rm -f /tmp/install-xray-node.sh /tmp/install-xray-node.sh.[0-9]*
   rm -rf /root/xray-node-backup-*
   log "已清理残余临时/备份文件"
 }
@@ -806,6 +805,18 @@ if [[ "$SELF_TEST" == 1 ]]; then
   else
     warn "self-test 未找到 Xray 二进制，跳过内核校验（正式安装时会校验）"
   fi
+  # 静态断言：清理范围 / ACME pre-hook / 校验严格 / BBR 备份 / 失败恢复 / UFW 记录
+  if grep -q "find /root /tm[p]" "$0"; then die "self-test 失败：cleanup 仍有通配扫描删除"; fi
+  grep -q 'install-xray-node.sh.\[0-9\]' "$0" || die "self-test 失败：cleanup 未限定本脚本副本"
+  [[ "$(grep -c -- '--pre-hook "ufw allow 80/tcp' "$0")" -ge 3 ]] || die "self-test 失败：standalone 缺 pre-hook"
+  grep -q '校验和文件下载失败，已停止安装' "$0" || die "self-test 失败：校验下载失败未 die"
+  grep -q '校验和文件格式无法识别，已停止安装' "$0" || die "self-test 失败：校验格式异常未 die"
+  grep -q 'backup_bbr_prev' "$0" || die "self-test 失败：缺 BBR 备份"
+  grep -q 'bbr-prev.txt' "$0" || die "self-test 失败：缺 BBR 恢复记录"
+  grep -q 'on_install_error' "$0" || die "self-test 失败：缺失败恢复 trap"
+  grep -q 'OLD_SERVICE_STOPPED=1' "$0" || die "self-test 失败：未标记旧服务已停"
+  grep -q 'ufw 未启用，防火墙规则已记录' "$0" || die "self-test 失败：ufw 未启用时未记录规则"
+  log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -868,8 +879,17 @@ do_system_update() {
     || warn "系统更新未完全成功"
   log "系统更新完成"
 }
+backup_bbr_prev() { # 首次写 BBR 配置前保存原拥塞控制/qdisc，卸载时恢复
+  [[ -f /etc/xray-node/bbr-prev.txt ]] && return 0
+  mkdir -p /etc/xray-node
+  {
+    echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
+    echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+  } >/etc/xray-node/bbr-prev.txt
+}
 do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  backup_bbr_prev
   cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -897,7 +917,19 @@ do_uninstall() {
     "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
   done
   rm -f /etc/sysctl.d/99-xray-node-bbr.conf
-  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+  if [[ -f /etc/xray-node/bbr-prev.txt ]]; then
+    _prev_cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/xray-node/bbr-prev.txt | head -1)"
+    _prev_qdisc="$(sed -n 's/^default_qdisc=//p' /etc/xray-node/bbr-prev.txt | head -1)"
+    sysctl -w "net.ipv4.tcp_congestion_control=${_prev_cc:-cubic}" >/dev/null 2>&1 || true
+    sysctl -w "net.core.default_qdisc=${_prev_qdisc:-fq_codel}" >/dev/null 2>&1 || true
+    rm -f /etc/xray-node/bbr-prev.txt
+    log "已恢复安装前拥塞控制 ${_prev_cc:-cubic} / qdisc ${_prev_qdisc:-fq_codel}"
+  else
+    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+    sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
+    log "无 BBR 备份记录，已恢复默认 cubic / fq_codel"
+  fi
+  if command -v ufw >/dev/null; then
     local rule
     if [[ -f /etc/xray-node/ufw-rules.txt ]]; then
       while read -r rule; do
@@ -1259,8 +1291,23 @@ fi
 
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
+OLD_SERVICE_STOPPED=0
+on_install_error() {
+  warn "脚本在第 $1 行出错，已停止"
+  if [[ "${EXISTING:-0}" == 1 && "$OLD_SERVICE_STOPPED" == 1 ]]; then
+    warn "尝试恢复旧服务（配置可能已被覆盖，尽力而为）"
+    systemctl restart xray-node xray-node-sub >/dev/null 2>&1 || true
+    if systemctl is-active --quiet xray-node; then
+      warn "旧服务已恢复运行；修复问题后重跑脚本完成安装"
+    else
+      warn "旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
+    fi
+  else
+    warn "已完成步骤不会自动回滚，修复后直接重跑即可"
+  fi
+}
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
-trap 'warn "脚本在第 $LINENO 行出错，已停止。已完成步骤不会自动回滚，修复后直接重跑即可"' ERR
+trap 'on_install_error $LINENO' ERR
 
 # ---------- 系统准备 ----------
 log "安装依赖"
@@ -1364,7 +1411,8 @@ elif [[ "$IP_MODE" == 1 ]]; then
     # 已有未到期证书时 --issue 会提示 Add '--force' 并返回非零，此时直接安装已有证书
     /root/.acme.sh/acme.sh --issue --server letsencrypt \
       --certificate-profile shortlived --days 3 \
-      -d "$PUBLIC_IP" --standalone --keylength ec-384 || true
+      -d "$PUBLIC_IP" --standalone --keylength ec-384 \
+      --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" || true
     if [[ -f "/root/.acme.sh/${PUBLIC_IP}_ecc/fullchain.cer" ]]; then
       /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
         --key-file "$CERT_DIR/key.pem" \
@@ -1393,6 +1441,7 @@ else
       warn "DNS 验证签发失败（token 权限？），改用 80 端口验证（域名需已灰云指向本机、安全组放行 TCP 80）"
       ensure_ufw_80
     /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
+        --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" \
         || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
            || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
         || die "证书签发失败：检查 CF token 权限（Zone Read + DNS Edit），或手动灰云解析到本机并放行 TCP 80 后重跑"
@@ -1401,6 +1450,7 @@ else
     log "签发证书 $NODE_HOST（80 端口验证，域名需已灰云指向本机）"
     ensure_ufw_80
     /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
+        --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" \
       || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
          || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
       || die "证书签发失败，检查域名指向本机且 80 端口放行"
@@ -1423,6 +1473,7 @@ fi
 
 # ---------- BBR ----------
 if [[ "${BBR_MODE:-on}" == on ]]; then
+  backup_bbr_prev
   cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -1446,20 +1497,19 @@ log "安装 Xray-core $XRAY_VERSION ($XRAY_ARCH)"
 _xray_pkg="Xray-linux-$XRAY_ARCH.zip"
 curl -fL --retry 3 -o "$TMPDIR_WORK/xray.zip" \
   "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg"
-if curl -fsSL --max-time 15 -o "$TMPDIR_WORK/xray.zip.dgst" \
-     "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg.dgst" 2>/dev/null; then
-  _expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zip.dgst" | grep -oiE '[a-f0-9]{64}' | head -1 || true)"
-  _actual="$(sha256sum "$TMPDIR_WORK/xray.zip" | awk '{print $1}')"
-  if [[ -n "$_expected" ]]; then
-    [[ "$_expected" == "$_actual" ]] || die "Xray 安装包校验和不匹配，已停止"
-    log "安装包校验和验证通过"
-  fi
-fi
+curl -fsSL --retry 3 --max-time 15 -o "$TMPDIR_WORK/xray.zip.dgst" \
+  "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg.dgst" \
+  || die "Xray 校验和文件下载失败，已停止安装（不跳过校验）"
+_expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zip.dgst" | grep -oiE '[a-f0-9]{64}' | head -1 || true)"
+[[ -n "$_expected" ]] || die "Xray 校验和文件格式无法识别，已停止安装（不跳过校验）"
+_actual="$(sha256sum "$TMPDIR_WORK/xray.zip" | awk '{print $1}')"
+[[ "$_expected" == "$_actual" ]] || die "Xray 安装包校验和不匹配，已停止"
+log "安装包校验和验证通过"
 mkdir -p "$TMPDIR_WORK/xray-pkg"
 unzip -o -q "$TMPDIR_WORK/xray.zip" -d "$TMPDIR_WORK/xray-pkg"
 [[ -x "$TMPDIR_WORK/xray-pkg/xray" ]] || die "Xray 安装包结构异常"
 
-[[ "$EXISTING" == 1 ]] && systemctl stop xray-node || true
+if [[ "$EXISTING" == 1 ]]; then systemctl stop xray-node || true; OLD_SERVICE_STOPPED=1; fi
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
@@ -1551,21 +1601,23 @@ if ! systemctl is-active --quiet xray-node; then
 fi
 log "xray-node 已启动（$NODE_DESC）"
 
-# 本机防火墙（ufw 在用才开；云安全组仍需手动放行）
+# 本机防火墙：规则始终记录（ufw 以后启用/卸载可清理），启用时才实际放行；云安全组仍需手动放行
+mkdir -p "$CONFIG_DIR"
+{
+  [[ -f "$CONFIG_DIR/ufw-rules.txt" ]] && cat "$CONFIG_DIR/ufw-rules.txt"
+  [[ "$NEED_XHTTP" == 1 ]] && echo "$XHTTP_PORT/tcp"
+  [[ "$NEED_HY2" == 1 ]] && echo "$HY2_PORT/udp"
+  [[ "$HY2_HOPPING" == on ]] && echo "${HY2_HOP_RANGE/-/:}/udp"
+  [[ "$SUB_MODE" == on ]] && echo "$SUB_PORT/tcp"
+  [[ "${ACME_STANDALONE:-0}" == 1 ]] && echo "80/tcp"
+} | sort -u >"$CONFIG_DIR/ufw-rules.txt.tmp" && mv "$CONFIG_DIR/ufw-rules.txt.tmp" "$CONFIG_DIR/ufw-rules.txt" || true
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-  [[ "$NEED_XHTTP" == 1 ]] && ufw allow "$XHTTP_PORT/tcp" >/dev/null
-  [[ "$NEED_HY2" == 1 ]] && ufw allow "$HY2_PORT/udp" >/dev/null
-  [[ "$HY2_HOPPING" == on ]] && ufw allow "${HY2_HOP_RANGE/-/:}/udp" >/dev/null
-  [[ "$SUB_MODE" == on ]] && ufw allow "$SUB_PORT/tcp" >/dev/null
-  {
-    [[ -f "$CONFIG_DIR/ufw-rules.txt" ]] && cat "$CONFIG_DIR/ufw-rules.txt"
-    [[ "$NEED_XHTTP" == 1 ]] && echo "$XHTTP_PORT/tcp"
-    [[ "$NEED_HY2" == 1 ]] && echo "$HY2_PORT/udp"
-    [[ "$HY2_HOPPING" == on ]] && echo "${HY2_HOP_RANGE/-/:}/udp"
-    [[ "$SUB_MODE" == on ]] && echo "$SUB_PORT/tcp"
-    [[ "${ACME_STANDALONE:-0}" == 1 ]] && echo "80/tcp"
-  } | sort -u >"$CONFIG_DIR/ufw-rules.txt.tmp" && mv "$CONFIG_DIR/ufw-rules.txt.tmp" "$CONFIG_DIR/ufw-rules.txt" || true
+  while read -r _rule; do
+    [[ -n "$_rule" ]] && ufw allow "$_rule" >/dev/null 2>&1 || true
+  done <"$CONFIG_DIR/ufw-rules.txt"
   log "ufw 已放行节点端口"
+else
+  log "ufw 未启用，防火墙规则已记录到 $CONFIG_DIR/ufw-rules.txt（启用 ufw 后需放行其中端口）"
 fi
 
 # ---------- 汇总与订阅打印 ----------
