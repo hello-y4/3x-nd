@@ -31,6 +31,9 @@
 #   HY2_HOPPING   Hy2 端口跳跃 on | off，默认 off
 #   HY2_HOP_RANGE 跳跃端口段，默认 20000-30000（不能包含 HY2_PORT）
 #   HY2_HOP_INTERVAL 跳跃间隔秒数，默认 30（写入 Clash hop-interval）
+#   XHTTP_PATH    XHTTP 路径（不带 /），默认空=根路径 /（与面板生成一致）
+#   WARP_ENDPOINT WARP MASQUE 端点 IP，默认注册返回的端点
+#   UPDATE_MODE   on 时安装前 apt-get upgrade，默认 off（菜单可手动更新）
 #   REALITY_SNI   只填 SNI 域名，目标自动识别为 域名:443（填 域名:端口 可改目标端口）
 #   REALITY_DEST  可选，预设目标 域名:端口（给了就不再问 SNI）
 #   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque（注册复用，存 /etc/xray-node/warp-reg.json）
@@ -50,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.8.4"
+SCRIPT_VERSION="0.9.0"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -150,7 +153,7 @@ build_geodata_config() {
 # 由 WARP 注册结果 JSON 生成 warp-masque 出站（$1=注册结果文件）
 build_warp_outbound() {
   jq '
-    (.endpoint // "162.159.198.2") as $ep
+    (env.WARP_ENDPOINT // .endpoint // "162.159.198.2") as $ep
     | {
         tag: "warp-masque", protocol: "masque",
         settings: {address: $ep, port: 443,
@@ -250,14 +253,14 @@ build_vless_link() {
         xhttpSettings:{path:$path,host:"",mode:"auto"}}}' | jq -Rr @uri)"
   fi
   printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=xhttp&path=%%2F%s&mode=auto%s#xhttp-reality' \
-    "$CLIENT_UUID" "$NODE_HOST" "${XHTTP_PORT:-443}" "${VLESS_ENCRYPTION:-none}" "$REALITY_SNI" \
+    "$CLIENT_UUID" "${NODE_HOST_URL:-$NODE_HOST}" "${XHTTP_PORT:-443}" "${VLESS_ENCRYPTION:-none}" "$REALITY_SNI" \
     "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "${SPIDER_X:-}" "$XHTTP_PATH" "$extra"
 }
 build_hy2_link() {
   local mport=""
   [[ "${HY2_HOPPING:-off}" == on && -n "${HY2_HOP_RANGE:-}" ]] && mport="&mport=$HY2_HOP_RANGE"
   printf 'hy2://%s@%s:%s?obfs=salamander&obfs-password=%s&sni=%s&alpn=h3&insecure=%s%s#hy2' \
-    "$HY2_AUTH" "$NODE_HOST" "${HY2_PORT:-443}" "$HY2_OBFS_PASSWORD" \
+    "$HY2_AUTH" "${NODE_HOST_URL:-$NODE_HOST}" "${HY2_PORT:-443}" "$HY2_OBFS_PASSWORD" \
     "$NODE_HOST" "${HY2_INSECURE:-0}" "$mport"
 }
 
@@ -413,7 +416,6 @@ dns:
     - captive.apple.com
     - www.msftconnecttest.com
     - dns.msftncsi.com
-    - "+.xmwav.net"
 
   # DNS 引导解析：必须使用 IP，避免 DoH 域名自身出现解析循环
   default-nameserver:
@@ -513,17 +515,14 @@ rules:
   - AND,((NETWORK,TCP),(DST-PORT,5349)),REJECT
 
   # 指定域名直连
-  - DOMAIN-SUFFIX,xmwav.net,DIRECT
   - DOMAIN-SUFFIX,apple.com,DIRECT
   - DOMAIN-SUFFIX,microsoft.com,DIRECT
-  - DOMAIN-SUFFIX,dnshe.com,DIRECT
   
   # 避免被国内规则集误判直连
   - DOMAIN-SUFFIX,browserleaks.com,🚀 节点选择
   
 
   # 国内域名 / 国内 IP 直连
-  - GEOSITE,private,DIRECT
   - GEOSITE,cn,DIRECT
   - GEOSITE,geolocation-cn,DIRECT
   - GEOSITE,category-ai-cn,DIRECT
@@ -557,12 +556,14 @@ ROUTES = {
 }
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = "nginx"
+    sys_version = ""
+    def version_string(self):
+        return "nginx"
     def _serve(self, head_only=False):
         route = ROUTES.get(self.path.split("?", 1)[0])
         if route is None:
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self.close_connection = True
             return
         try:
             with open(route[0], "rb") as f:
@@ -797,9 +798,10 @@ if [[ -z "$DOMAIN" ]]; then
   if [[ -z "${PUBLIC_IP:-}" ]]; then
     PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
     [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://icanhazip.com || true)"
+    [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -6 -fsS --max-time 10 https://api64.ipify.org || true)"
   fi
-  [[ "$PUBLIC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-    || die "探测不到公网 IPv4，请用 PUBLIC_IP= 指定"
+  [[ "$PUBLIC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$PUBLIC_IP" == *:* ]] \
+    || die "探测不到公网 IP，请用 PUBLIC_IP= 指定"
   NODE_HOST="$PUBLIC_IP"
   log "IP 直连模式: $PUBLIC_IP（自动申请 IP 证书，失败回退自签）"
 else
@@ -825,6 +827,8 @@ if [[ -z "${NODE_MODE:-}" && -t 0 ]]; then
     esac
   done
 fi
+NODE_HOST_URL="$NODE_HOST"
+[[ "$NODE_HOST" == *:* ]] && NODE_HOST_URL="[$NODE_HOST]"
 NODE_MODE="${NODE_MODE:-both}"
 case "$NODE_MODE" in both|xhttp|hy2) ;; *) die "NODE_MODE 只能是 both/xhttp/hy2" ;; esac
 NEED_XHTTP=0; [[ "$NODE_MODE" == both || "$NODE_MODE" == xhttp ]] && NEED_XHTTP=1
@@ -982,9 +986,11 @@ if [[ "$SUB_MODE" == on ]]; then
   CLASH_SUB_PATH="${CLASH_SUB_PATH#/}"; CLASH_SUB_PATH="${CLASH_SUB_PATH%/}"
 fi
 XRAY_VERSION="${XRAY_VERSION:-latest}"
-if [[ "$NEED_HY2" == 1 && "$IP_MODE" == 0 ]]; then
+NEED_CERT=0
+[[ "$NEED_HY2" == 1 || "$SUB_MODE" == on ]] && NEED_CERT=1
+if [[ "$NEED_CERT" == 1 && "$IP_MODE" == 0 ]]; then
   prompt ACME_EMAIL "acme.sh 邮箱" "admin@$DOMAIN"
-elif [[ "$NEED_HY2" == 1 ]]; then
+elif [[ "$NEED_CERT" == 1 ]]; then
   # IP 模式邮箱不能是 admin@IP（LE 会报 invalidContact），回车不填也可以
   prompt ACME_EMAIL "acme.sh 邮箱（回车不填）" ""
 fi
@@ -1045,7 +1051,7 @@ cat <<EOF
   ${C_BOLD}出口${C_RESET}    $([[ "$WARP_MODE" == warp-masque ]] && echo "warp-masque（注册 WARP 设备，兜底/STUN 走 WARP）" || echo "VPS 直连")
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
-  ${C_BOLD}证书${C_RESET}    $([[ "$NEED_HY2" == 0 ]] && echo "不需要（单 XHTTP+REALITY）" || ([[ "$IP_MODE" == 1 ]] && echo "LE IP 证书（80 验证，失败回退自签）" || ([[ -n "${CF_API_TOKEN:-}" ]] && echo "acme.sh DNS 验证 + 自动建灰云 A 记录" || echo "acme.sh 80 端口验证（域名需先指向本机）")))
+  ${C_BOLD}证书${C_RESET}    $([[ "$NEED_CERT" == 0 ]] && echo "不需要（单 XHTTP+REALITY 且不开短链）" || ([[ "$IP_MODE" == 1 ]] && echo "LE IP 证书（80 验证，失败回退自签）" || ([[ -n "${CF_API_TOKEN:-}" ]] && echo "acme.sh DNS 验证 + 自动建灰云 A 记录" || echo "acme.sh 80 端口验证（域名需先指向本机）")))
   ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链服务 TCP $SUB_PORT，路径 /$SUB_PATH 与 /$CLASH_SUB_PATH（有真证书走 HTTPS）" || echo "不开启短链，只打印链接 + Clash 配置文件")
 EOF
 ui_line
@@ -1092,9 +1098,13 @@ trap 'rm -rf "$TMPDIR_WORK"' EXIT
 trap 'warn "脚本在第 $LINENO 行出错，已停止。已完成步骤不会自动回滚，修复后直接重跑即可"' ERR
 
 # ---------- 系统准备 ----------
-log "系统更新并安装依赖"
+log "安装依赖"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y || { warn "apt update 失败，移除 cloudflared 源后重试"; rm -f /etc/apt/sources.list.d/cloudflared.list; apt-get update -y; }
+if [[ "${UPDATE_MODE:-off}" == on ]]; then
+  log "系统更新（UPDATE_MODE=on，apt-get upgrade）"
+  apt-get upgrade -y -o Dpkg::Options::=--force-confold || warn "系统更新未完全成功"
+fi
 apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3 ca-certificates iproute2 openssl cron socat qrencode
 systemctl enable --now cron >/dev/null 2>&1 || true
 
@@ -1169,8 +1179,9 @@ install_acme() {
   fi
   /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
 }
-if [[ "$NEED_HY2" == 0 ]]; then
-  log "单 XHTTP+REALITY，不需要证书，跳过签发"
+CERT_OK=0
+if [[ "$NEED_CERT" == 0 ]]; then
+  log "单 XHTTP+REALITY 且不开短链，不需要证书，跳过签发"
 elif [[ "$IP_MODE" == 1 ]]; then
   _ip_cert_ok=0
   log "申请 Lets Encrypt IP 证书（$PUBLIC_IP，shortlived 约 6 天，80 端口验证）"
@@ -1184,7 +1195,7 @@ elif [[ "$IP_MODE" == 1 ]]; then
       /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
         --key-file "$CERT_DIR/key.pem" \
         --fullchain-file "$CERT_DIR/fullchain.pem" \
-        --reloadcmd "systemctl restart xray-node xray-node-sub || true" && _ip_cert_ok=1
+        --reloadcmd "systemctl restart xray-node xray-node-sub || true" && _ip_cert_ok=1 && CERT_OK=1
     fi
   fi
   if [[ "$_ip_cert_ok" == 1 ]]; then
@@ -1227,8 +1238,9 @@ else
     --fullchain-file "$CERT_DIR/fullchain.pem" \
     --reloadcmd "systemctl restart xray-node xray-node-sub || true" \
   || die "证书安装失败"
+  CERT_OK=1
 fi
-if [[ "$NEED_HY2" == 1 ]]; then
+if [[ -f "$CERT_DIR/key.pem" ]]; then
   chmod 600 "$CERT_DIR/key.pem"
   chmod 644 "$CERT_DIR/fullchain.pem"
 fi
@@ -1289,7 +1301,8 @@ REALITY_PUBLIC_KEY="$(awk -F': ' '/PublicKey|Public key|Password/{print $2}' <<<
 [[ -n "$REALITY_PRIVATE_KEY" && -n "$REALITY_PUBLIC_KEY" ]] \
   || die "REALITY 密钥生成失败: $_keys"
 REALITY_SHORT_ID="$(rand_hex 1)"
-XHTTP_PATH=""
+XHTTP_PATH="${XHTTP_PATH:-}"
+XHTTP_PATH="${XHTTP_PATH#/}"
 SPIDER_X="$(rand_alnum 8)"
 # VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
 _enc=""
@@ -1350,7 +1363,7 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
        publicKey: $c.peers[0].public_key,
        address: ([$c.interface.addresses.v4, $c.interface.addresses.v6]
                  | map(select(. != null and . != ""))),
-       endpoint: (($c.peers[0].endpoint.v4 // "162.159.198.2")
+       endpoint: ((env.WARP_ENDPOINT // $c.peers[0].endpoint.v4 // "162.159.198.2")
                   | sub(":[0-9]+$"; ""))}' \
     >"$TMPDIR_WORK/warp-reg.json" || return 1
   jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
@@ -1506,7 +1519,7 @@ if [[ "$SUB_MODE" == on ]]; then
   chmod 755 "$INSTALL_DIR/sub-server.py"
   # 有真证书才走 HTTPS（自签证书客户端会拒，退回 HTTP）
   SUB_SCHEME="http"; _sub_cert=""; _sub_key=""
-  if [[ "$NEED_HY2" == 1 && "${HY2_INSECURE:-0}" == 0 \
+  if [[ "${CERT_OK:-0}" == 1 && "${HY2_INSECURE:-0}" == 0 \
         && -f "$CERT_DIR/fullchain.pem" && -f "$CERT_DIR/key.pem" ]]; then
     SUB_SCHEME="https"
     _sub_cert="$CERT_DIR/fullchain.pem"
@@ -1554,8 +1567,8 @@ EOF
     || die "订阅短链本机自测失败（v2rayN 路径）"
   curl "${_curl_opt[@]}" "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$CLASH_SUB_PATH" >/dev/null \
     || die "订阅短链本机自测失败（Clash 路径）"
-  SUB_V2RAYN_URL="$SUB_SCHEME://$NODE_HOST:$SUB_PORT/$SUB_PATH"
-  SUB_CLASH_URL="$SUB_SCHEME://$NODE_HOST:$SUB_PORT/$CLASH_SUB_PATH"
+  SUB_V2RAYN_URL="$SUB_SCHEME://$NODE_HOST_URL:$SUB_PORT/$SUB_PATH"
+  SUB_CLASH_URL="$SUB_SCHEME://$NODE_HOST_URL:$SUB_PORT/$CLASH_SUB_PATH"
   SUB_SUMMARY="v2rayN 短链: $SUB_V2RAYN_URL
 Clash 短链:  $SUB_CLASH_URL
 "
@@ -1590,6 +1603,18 @@ v2rayN 订阅:
 $LINKS_BLOCK
 EOF
 chmod 600 "$SUMMARY"
+cat >/usr/local/bin/xnode <<'XNODE_EOF'
+#!/usr/bin/env bash
+# x-nd 运维快捷命令
+case "${1:-info}" in
+  info) cat /usr/x-nd-summary.txt ;;
+  restart) systemctl restart xray-node xray-node-sub; systemctl status xray-node xray-node-sub --no-pager | head -20 ;;
+  log) journalctl -u xray-node -n "${2:-50}" --no-pager ;;
+  status) systemctl status xray-node xray-node-sub xray-node-hop --no-pager ;;
+  *) echo "用法: xnode [info|restart|log [行数]|status]" ;;
+esac
+XNODE_EOF
+chmod 755 /usr/local/bin/xnode
 
 ui_title "完成：订阅"
 cat <<EOF

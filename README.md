@@ -27,3 +27,14 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/uninstall.sh -o 
 ```
 
 列清单确认后删除服务和配置，保留 acme.sh 证书。
+
+## 运维
+
+```bash
+xnode info     # 查看汇总（订阅链接等）
+xnode restart  # 重启节点与订阅服务
+xnode log      # 查看节点日志
+xnode status   # 查看服务状态
+```
+
+可选环境变量：`XHTTP_PATH`（XHTTP 路径，默认根路径）、`WARP_ENDPOINT`（WARP 端点 IP）、`UPDATE_MODE=on`（安装前系统升级）。
