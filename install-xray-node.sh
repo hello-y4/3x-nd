@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.10"
+SCRIPT_VERSION="0.9.11"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -867,6 +867,16 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q 'NoNewPrivileges=yes' "$0" || die "self-test 失败：订阅服务缺 NoNewPrivileges"
   grep -q '/etc/os-release' "$0" || die "self-test 失败：缺系统兼容性检测"
   grep -q 'check_port_free' "$0" || die "self-test 失败：缺重装端口预检"
+  grep -q 'ufw_rule_exists' "$0" || die "self-test 失败：UFW 未判断原有规则"
+  grep -q '用户原有，不记录、卸载不删' "$0" || die "self-test 失败：UFW 可能误删用户规则"
+  grep -q 'ROLLBACK_DIR' "$0" || die "self-test 失败：缺真回滚备份"
+  grep -q 'cert_still_valid' "$0" || die "self-test 失败：证书复用未查有效期"
+  grep -q 'checkend 86400' "$0" || die "self-test 失败：证书有效期检查缺失"
+  grep -q 'restore_bbr_prev' "$0" || die "self-test 失败：缺 BBR 恢复函数"
+  grep -q 'bbr-conf-orig' "$0" || die "self-test 失败：未备份原 sysctl 文件"
+  grep -q 'ipaddress' "$0" || die "self-test 失败：PUBLIC_IP 未用 ipaddress 验证"
+  grep -q 'valid_domain' "$0" || die "self-test 失败：SNI/DEST 未校验域名"
+  grep -q 'cloudflared.list.bak-xnd' "$0" || die "self-test 失败：apt 源未备份禁用"
   log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -930,13 +940,57 @@ do_system_update() {
     || warn "系统更新未完全成功"
   log "系统更新完成"
 }
+ufw_rule_exists() { # $1=端口/协议，ufw 已有该 ALLOW 规则返回 0
+  command -v ufw >/dev/null || return 1
+  ufw status 2>/dev/null | grep -qE "^${1//\//\\/}[[:space:]]+ALLOW"
+}
+valid_ip() { # $1=IP，python3 ipaddress 验证，无 python3 时严格正则
+  if command -v python3 >/dev/null; then
+    python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$1" 2>/dev/null
+  elif [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    local o; for o in "${BASH_REMATCH[@]:1:4}"; do (( o <= 255 )) || return 1; done
+  else
+    return 1
+  fi
+}
+valid_domain() { # $1=域名
+  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ && "$1" != *".."* ]]
+}
+cert_still_valid() { # $1=证书文件，剩余有效期 >1 天返回 0
+  [[ -f "$1" ]] && openssl x509 -in "$1" -noout -checkend 86400 >/dev/null 2>&1
+}
 backup_bbr_prev() { # 首次写 BBR 配置前保存原拥塞控制/qdisc，卸载时恢复
-  [[ -f /etc/xray-node/bbr-prev.txt ]] && return 0
   mkdir -p /etc/xray-node
+  # 原有同名 sysctl 文件若非脚本生成，先备份内容（卸载时还原）
+  if [[ -f /etc/sysctl.d/99-xray-node-bbr.conf && ! -f /etc/xray-node/bbr-conf-orig.txt ]] \
+     && ! grep -qx 'net.ipv4.tcp_congestion_control = bbr' /etc/sysctl.d/99-xray-node-bbr.conf; then
+    cp -a /etc/sysctl.d/99-xray-node-bbr.conf /etc/xray-node/bbr-conf-orig.txt
+  fi
+  [[ -f /etc/xray-node/bbr-prev.txt ]] && return 0
   {
     echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
     echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
   } >/etc/xray-node/bbr-prev.txt
+}
+restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无记录不强行改系统参数
+  rm -f /etc/sysctl.d/99-xray-node-bbr.conf
+  if [[ -f /etc/xray-node/bbr-conf-orig.txt ]]; then
+    cp -a /etc/xray-node/bbr-conf-orig.txt /etc/sysctl.d/99-xray-node-bbr.conf
+    rm -f /etc/xray-node/bbr-conf-orig.txt
+    sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || true
+    log "已还原原有 sysctl 配置文件 99-xray-node-bbr.conf"
+  fi
+  if [[ -f /etc/xray-node/bbr-prev.txt ]]; then
+    local _cc _qd
+    _cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/xray-node/bbr-prev.txt | head -1)"
+    _qd="$(sed -n 's/^default_qdisc=//p' /etc/xray-node/bbr-prev.txt | head -1)"
+    [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
+    [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+    rm -f /etc/xray-node/bbr-prev.txt
+    log "已恢复安装前拥塞控制 ${_cc:-未知} / qdisc ${_qd:-未知}"
+  else
+    log "无 BBR 备份记录，仅删除脚本 BBR 配置，未改动当前拥塞控制参数"
+  fi
 }
 do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
@@ -967,19 +1021,7 @@ do_uninstall() {
     "$ipt" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
     "$ipt" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
   done
-  rm -f /etc/sysctl.d/99-xray-node-bbr.conf
-  if [[ -f /etc/xray-node/bbr-prev.txt ]]; then
-    _prev_cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/xray-node/bbr-prev.txt | head -1)"
-    _prev_qdisc="$(sed -n 's/^default_qdisc=//p' /etc/xray-node/bbr-prev.txt | head -1)"
-    sysctl -w "net.ipv4.tcp_congestion_control=${_prev_cc:-cubic}" >/dev/null 2>&1 || true
-    sysctl -w "net.core.default_qdisc=${_prev_qdisc:-fq_codel}" >/dev/null 2>&1 || true
-    rm -f /etc/xray-node/bbr-prev.txt
-    log "已恢复安装前拥塞控制 ${_prev_cc:-cubic} / qdisc ${_prev_qdisc:-fq_codel}"
-  else
-    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-    sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
-    log "无 BBR 备份记录，已恢复默认 cubic / fq_codel"
-  fi
+  restore_bbr_prev
   if command -v ufw >/dev/null; then
     local rule
     if [[ -f /etc/xray-node/ufw-rules.txt ]]; then
@@ -1048,8 +1090,7 @@ if [[ -z "$DOMAIN" ]]; then
     [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://icanhazip.com || true)"
     [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -6 -fsS --max-time 10 https://api64.ipify.org || true)"
   fi
-  [[ "$PUBLIC_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$PUBLIC_IP" == *:* ]] \
-    || die "探测不到公网 IP，请用 PUBLIC_IP= 指定"
+  valid_ip "$PUBLIC_IP" || die "公网 IP 不合法: $PUBLIC_IP，请用 PUBLIC_IP= 指定有效 IP"
   NODE_HOST="$PUBLIC_IP"
   log "IP 直连模式: $PUBLIC_IP（自动申请 IP 证书，失败回退自签）"
 else
@@ -1252,6 +1293,16 @@ esac
 case "$ROUTING_MODE" in full|none) ;; *) die "ROUTING_MODE 只能是 full/none" ;; esac
 case "$SUB_MODE" in on|off) ;; *) die "SUB_MODE 只能是 on/off" ;; esac
 case "${BBR_MODE:-on}" in on|off) ;; *) die "BBR_MODE 只能是 on/off" ;; esac
+valid_domain "$REALITY_SNI" || die "REALITY_SNI 域名格式不合法: $REALITY_SNI"
+_dest_host="${REALITY_DEST%:*}"; _dest_port="${REALITY_DEST##*:}"
+valid_domain "$_dest_host" || die "REALITY 目标域名格式不合法: $REALITY_DEST"
+[[ "$_dest_port" =~ ^[0-9]+$ ]] && (( _dest_port >= 1 && _dest_port <= 65535 )) \
+  || die "REALITY 目标端口不合法: $_dest_port（1-65535）"
+if [[ -n "${XHTTP_PATH:-}" ]]; then
+  _xp="${XHTTP_PATH#/}"
+  [[ "$_xp" =~ ^[A-Za-z0-9/_-]+$ && "$_xp" != *".."* ]] \
+    || die "XHTTP_PATH 只能含字母、数字、/、-、_ 且不能含 ..: $XHTTP_PATH"
+fi
 case "$HY2_HOPPING" in on|off) ;; *) die "HY2_HOPPING 只能是 on/off" ;; esac
 case "${XHTTP_SPLIT:-off}" in on|off) ;; *) die "XHTTP_SPLIT 只能是 on/off" ;; esac
 if [[ "${XHTTP_SPLIT:-off}" == on ]]; then
@@ -1381,15 +1432,32 @@ command -v ss >/dev/null || apt-get install -y iproute2 >/dev/null
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 OLD_SERVICE_STOPPED=0
+ROLLBACK_DIR="$TMPDIR_WORK/rollback"
+if [[ "$EXISTING" == 1 ]]; then
+  # 真回滚备份：临时目录，成功后随 tmp 清理，不留备份目录
+  mkdir -p "$ROLLBACK_DIR"
+  for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$INSTALL_DIR/xray" \
+            /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
+            /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
+    [[ -f "$_f" ]] && cp -a "$_f" "$ROLLBACK_DIR/$(echo "$_f" | tr '/' '_')" || true
+  done
+  log "已备份旧配置/二进制/服务文件到临时目录（失败自动回滚，成功自动清理）"
+fi
 on_install_error() {
   warn "脚本在第 $1 行出错，已停止"
-  if [[ "${EXISTING:-0}" == 1 && "$OLD_SERVICE_STOPPED" == 1 ]]; then
-    warn "尝试恢复旧服务（配置可能已被覆盖，尽力而为）"
+  if [[ "${EXISTING:-0}" == 1 && -d "$ROLLBACK_DIR" ]]; then
+    warn "回滚旧配置/二进制/服务文件并恢复旧服务"
+    for _b in "$ROLLBACK_DIR"/*; do
+      [[ -f "$_b" ]] || continue
+      _orig="$(basename "$_b" | tr '_' '/')"
+      mkdir -p "$(dirname "$_orig")" && cp -a "$_b" "$_orig" || true
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl restart xray-node xray-node-sub >/dev/null 2>&1 || true
     if systemctl is-active --quiet xray-node; then
-      warn "旧服务已恢复运行；修复问题后重跑脚本完成安装"
+      warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
     else
-      warn "旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
+      warn "已回滚文件但旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
     fi
   else
     warn "已完成步骤不会自动回滚，修复后直接重跑即可"
@@ -1401,7 +1469,20 @@ trap 'on_install_error $LINENO' ERR
 # ---------- 系统准备 ----------
 log "安装依赖"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y || { warn "apt update 失败，移除 cloudflared 源后重试"; rm -f /etc/apt/sources.list.d/cloudflared.list; apt-get update -y; }
+if ! apt-get update -y; then
+  if [[ -f /etc/apt/sources.list.d/cloudflared.list ]]; then
+    warn "apt update 失败，临时禁用 cloudflared 源（备份）后重试"
+    mv /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-xnd
+    if apt-get update -y; then
+      warn "cloudflared 源已禁用，备份在 /etc/apt/sources.list.d/cloudflared.list.bak-xnd（需要时改回）"
+    else
+      mv /etc/apt/sources.list.d/cloudflared.list.bak-xnd /etc/apt/sources.list.d/cloudflared.list
+      die "apt update 仍失败，已恢复 cloudflared 源；检查其他软件源/网络后重跑"
+    fi
+  else
+    die "apt update 失败，检查软件源/网络后重跑"
+  fi
+fi
 if [[ "${UPDATE_MODE:-off}" == on ]]; then
   log "系统更新（UPDATE_MODE=on，apt-get upgrade）"
   apt-get upgrade -y -o Dpkg::Options::=--force-confold || warn "系统更新未完全成功"
@@ -1416,6 +1497,7 @@ fi
 if [[ -n "${CF_API_TOKEN:-}" && -z "${PUBLIC_IP:-}" ]]; then
   die "探测不到公网 IPv4，请用 PUBLIC_IP= 指定"
 fi
+[[ -z "${PUBLIC_IP:-}" ]] || valid_ip "$PUBLIC_IP" || die "公网 IP 不合法: $PUBLIC_IP"
 PUBLIC_IP="${PUBLIC_IP:-未知}"
 
 # ---------- Cloudflare DNS：节点灰云 A 记录 ----------
@@ -1481,11 +1563,17 @@ install_acme() {
   /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
 }
 ACME_STANDALONE=0
-ensure_ufw_80() { # standalone 验证/续期需 TCP 80，ufw 在用时放行并保留
+# 80 端口策略：HTTP-01 续期需长期可达，放行后保留不回收（无 post-hook 删除）；
+# 仅当规则由脚本新建时才记入 ufw-rules，卸载时删除，用户原有规则不动。
+ensure_ufw_80() {
+  if ufw_rule_exists "80/tcp"; then
+    log "ufw 已有 80/tcp 放行规则（用户原有，不记录、卸载不删）"
+    return 0
+  fi
   ACME_STANDALONE=1
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
     ufw allow 80/tcp >/dev/null 2>&1 || true
-    log "ufw 已放行 TCP 80（证书验证与续期）"
+    log "ufw 已放行 TCP 80（证书验证与续期，保留）"
   fi
 }
 CERT_OK=0
@@ -1502,7 +1590,7 @@ elif [[ "$IP_MODE" == 1 ]]; then
       --certificate-profile shortlived --days 3 \
       -d "$PUBLIC_IP" --standalone --keylength ec-384 \
       --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" || true
-    if [[ -f "/root/.acme.sh/${PUBLIC_IP}_ecc/fullchain.cer" ]]; then
+    if cert_still_valid "/root/.acme.sh/${PUBLIC_IP}_ecc/fullchain.cer"; then
       /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
         --key-file "$CERT_DIR/key.pem" \
         --fullchain-file "$CERT_DIR/fullchain.pem" \
@@ -1525,14 +1613,14 @@ else
     log "签发证书 $NODE_HOST（DNS 验证）"
     export CF_Token="$CF_API_TOKEN" CF_Zone_ID="$CF_ZONE_ID"
     if ! /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$NODE_HOST" \
-       && [[ ! -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
-          && ! -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]]; then
+       && ! cert_still_valid "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
+       && ! cert_still_valid "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer"; then
       warn "DNS 验证签发失败（token 权限？），改用 80 端口验证（域名需已灰云指向本机、安全组放行 TCP 80）"
       ensure_ufw_80
     /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
         --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" \
-        || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
-           || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
+        || cert_still_valid "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
+        || cert_still_valid "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" \
         || die "证书签发失败：检查 CF token 权限（Zone Read + DNS Edit），或手动灰云解析到本机并放行 TCP 80 后重跑"
     fi
   else
@@ -1540,8 +1628,8 @@ else
     ensure_ufw_80
     /root/.acme.sh/acme.sh --issue --standalone -d "$NODE_HOST" \
         --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" \
-      || [[ -f "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
-         || -f "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" ]] \
+      || cert_still_valid "/root/.acme.sh/$NODE_HOST/fullchain.cer" \
+      || cert_still_valid "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" \
       || die "证书签发失败，检查域名指向本机且 80 端口放行"
   fi
   /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" \
@@ -1561,6 +1649,10 @@ if [[ "$NEED_CERT" == 1 && -f "$CERT_DIR/key.pem" ]]; then
 fi
 
 # ---------- BBR ----------
+if [[ "${BBR_MODE:-on}" == off && -f /etc/sysctl.d/99-xray-node-bbr.conf ]]; then
+  restore_bbr_prev
+  log "BBR_MODE=off：已移除之前脚本留下的 BBR 配置"
+fi
 if [[ "${BBR_MODE:-on}" == on ]]; then
   backup_bbr_prev
   cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
@@ -1690,17 +1782,29 @@ if ! systemctl is-active --quiet xray-node; then
 fi
 log "xray-node 已启动（$NODE_DESC）"
 
-# 本机防火墙：规则始终记录（ufw 以后启用/卸载可清理），启用时才实际放行；云安全组仍需手动放行
+# 本机防火墙：只记录脚本新建的规则（用户原有规则不记录、卸载不删）；云安全组仍需手动放行
 mkdir -p "$CONFIG_DIR"
+_old_rules=""; [[ -f "$CONFIG_DIR/ufw-rules.txt" ]] && _old_rules="$(cat "$CONFIG_DIR/ufw-rules.txt")"
+_candidates=""
+[[ "$NEED_XHTTP" == 1 ]] && _candidates="$_candidates $XHTTP_PORT/tcp"
+[[ "$NEED_HY2" == 1 ]] && _candidates="$_candidates $HY2_PORT/udp"
+[[ "$HY2_HOPPING" == on ]] && _candidates="$_candidates ${HY2_HOP_RANGE/-/:}/udp"
+[[ "$SUB_MODE" == on ]] && _candidates="$_candidates $SUB_PORT/tcp"
+[[ "${ACME_STANDALONE:-0}" == 1 ]] && _candidates="$_candidates 80/tcp"
+_ufw_active=0
+command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active" && _ufw_active=1
 {
-  [[ -f "$CONFIG_DIR/ufw-rules.txt" ]] && cat "$CONFIG_DIR/ufw-rules.txt"
-  [[ "$NEED_XHTTP" == 1 ]] && echo "$XHTTP_PORT/tcp"
-  [[ "$NEED_HY2" == 1 ]] && echo "$HY2_PORT/udp"
-  [[ "$HY2_HOPPING" == on ]] && echo "${HY2_HOP_RANGE/-/:}/udp"
-  [[ "$SUB_MODE" == on ]] && echo "$SUB_PORT/tcp"
-  [[ "${ACME_STANDALONE:-0}" == 1 ]] && echo "80/tcp"
+  [[ -n "$_old_rules" ]] && printf '%s\n' "$_old_rules"
+  for _rule in $_candidates; do
+    if [[ "$_ufw_active" == 1 ]] && ufw_rule_exists "$_rule" \
+       && ! grep -qx "$_rule" <<<"$_old_rules"; then
+      log "ufw 已有 $_rule 放行规则（用户原有，不记录、卸载不删）"
+      continue
+    fi
+    echo "$_rule"
+  done
 } | sort -u >"$CONFIG_DIR/ufw-rules.txt.tmp" && mv "$CONFIG_DIR/ufw-rules.txt.tmp" "$CONFIG_DIR/ufw-rules.txt" || true
-if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+if [[ "$_ufw_active" == 1 ]]; then
   while read -r _rule; do
     [[ -n "$_rule" ]] && ufw allow "$_rule" >/dev/null 2>&1 || true
   done <"$CONFIG_DIR/ufw-rules.txt"
