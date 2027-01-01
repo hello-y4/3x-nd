@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.3"
+SCRIPT_VERSION="0.9.4"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -1606,12 +1606,40 @@ chmod 600 "$SUMMARY"
 cat >/usr/local/bin/xnode <<'XNODE_EOF'
 #!/usr/bin/env bash
 # x-nd 运维快捷命令
+set -uo pipefail
+SUMMARY="/usr/x-nd-summary.txt"
 case "${1:-info}" in
-  info) cat /usr/x-nd-summary.txt ;;
-  restart) systemctl restart xray-node xray-node-sub; systemctl status xray-node xray-node-sub --no-pager | head -20 ;;
-  log) journalctl -u xray-node -n "${2:-50}" --no-pager ;;
-  status) systemctl status xray-node xray-node-sub xray-node-hop --no-pager ;;
-  *) echo "用法: xnode [info|restart|log [行数]|status]" ;;
+  info)
+    [[ -f "$SUMMARY" ]] || { echo "未找到节点汇总文件"; exit 1; }
+    cat "$SUMMARY"
+    if command -v qrencode >/dev/null; then
+      grep -E '^(v2rayN 短链|Clash 短链):' "$SUMMARY" | while read -r line; do
+        echo "----------------------------------------"
+        echo "二维码: $line"
+        qrencode -t ANSIUTF8 "${line#*: }"
+      done
+    fi
+    ;;
+  restart)
+    systemctl restart xray-node
+    systemctl is-active --quiet xray-node-sub && systemctl restart xray-node-sub || true
+    echo "节点服务已重启"
+    ;;
+  status) systemctl status xray-node xray-node-sub xray-node-hop --no-pager || true ;;
+  log)
+    if [[ "${2:-}" == "-f" ]]; then
+      journalctl -u xray-node -f -n 50
+    else
+      journalctl -u xray-node -n "${2:-50}" --no-pager
+    fi
+    ;;
+  *)
+    echo "用法: xnode [info|restart|status|log [行数|-f]]"
+    echo "  info     查看节点配置、订阅链接及二维码（默认）"
+    echo "  restart  重启节点与订阅服务"
+    echo "  status   查看运行状态"
+    echo "  log      查看内核日志（-f 实时跟踪）"
+    ;;
 esac
 XNODE_EOF
 chmod 755 /usr/local/bin/xnode
