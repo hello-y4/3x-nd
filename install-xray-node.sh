@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.9"
+SCRIPT_VERSION="0.9.10"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -1001,7 +1001,7 @@ PYEOF
     log "ufw 放行规则已清理"
   fi
   rm -rf /usr/local/xray-node /etc/xray-node
-  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml
+  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml /usr/local/bin/xnode
   log "卸载完成（acme.sh 证书保留）"
 }
 do_reboot() {

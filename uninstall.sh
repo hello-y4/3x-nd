@@ -24,5 +24,5 @@ for IPT in iptables ip6tables; do
 done
 rm -f /etc/sysctl.d/99-xray-node-bbr.conf
 rm -rf /usr/local/xray-node /etc/xray-node
-rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml
+rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml /usr/local/bin/xnode
 echo "卸载完成。acme.sh 证书保留，未动。"
