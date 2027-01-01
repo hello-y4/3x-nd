@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.2"
+SCRIPT_VERSION="0.9.3"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -987,9 +987,7 @@ if [[ "$SUB_MODE" == on ]]; then
 fi
 XRAY_VERSION="${XRAY_VERSION:-latest}"
 NEED_CERT=0
-if [[ "$NEED_HY2" == 1 ]] || [[ "$SUB_MODE" == on && "$IP_MODE" == 0 ]]; then
-  NEED_CERT=1
-fi
+[[ "$NEED_HY2" == 1 || "$SUB_MODE" == on ]] && NEED_CERT=1
 if [[ "$NEED_CERT" == 1 && "$IP_MODE" == 0 ]]; then
   prompt ACME_EMAIL "acme.sh 邮箱" "admin@$DOMAIN"
 elif [[ "$NEED_CERT" == 1 ]]; then
