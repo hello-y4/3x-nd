@@ -29,7 +29,7 @@
 #   XHTTP_SPLIT   XHTTP 上下行分离 on | off，默认 off（上行 IPv4 入口，下行 IPv6 入口，同机同入站）
 #   XHTTP_DOWNLOAD_HOST 下行入口地址（本机 IPv6 地址或 AAAA 域名，回车自动检测本机 IPv6）
 #   HY2_HOPPING   Hy2 端口跳跃 on | off，默认 off
-#   HY2_HOP_RANGE 跳跃端口段，默认 20000-30000（不能包含 HY2_PORT）
+#   HY2_HOP_RANGE 跳跃端口段，默认 28000-29000（不能包含 HY2_PORT）
 #   HY2_HOP_INTERVAL 跳跃间隔秒数，默认 30（写入 Clash hop-interval）
 #   XHTTP_PATH    XHTTP 路径（不带 /），默认随机 8 位
 #   WARP_ENDPOINT WARP MASQUE 端点 IP，默认注册返回的端点
@@ -54,7 +54,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.23"
+SCRIPT_VERSION="0.9.24"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -2215,7 +2215,7 @@ if [[ "$NEED_HY2" == 1 ]]; then
   prompt_yn HY2_HOPPING "Hy2 端口跳跃" "开启" "关闭" "on" "off" "n"
   if [[ "$HY2_HOPPING" == on && -z "${HY2_HOP_RANGE:-}" ]]; then
     while true; do
-      prompt HY2_HOP_RANGE "跳跃端口段（起始-结束）" "20000-30000"
+      prompt HY2_HOP_RANGE "跳跃端口段（起始-结束）" "28000-29000"
       if [[ "$HY2_HOP_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]] \
          && (( BASH_REMATCH[1] >= 1024 && BASH_REMATCH[2] <= 65535 && BASH_REMATCH[1] < BASH_REMATCH[2] )) \
          && (( HY2_PORT < BASH_REMATCH[1] || HY2_PORT > BASH_REMATCH[2] )); then
@@ -2348,8 +2348,8 @@ if [[ "${XHTTP_SPLIT:-off}" == on ]]; then
     || die "下行入口不合法（需有效 IPv6/IPv4 地址或域名）: $XHTTP_DOWNLOAD_HOST"
 fi
 if [[ "$HY2_HOPPING" == on ]]; then
-  HY2_HOP_RANGE="${HY2_HOP_RANGE:-20000-30000}"
-  [[ "$HY2_HOP_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]] || die "跳跃端口段格式应为 起始-结束，如 20000-30000"
+  HY2_HOP_RANGE="${HY2_HOP_RANGE:-28000-29000}"
+  [[ "$HY2_HOP_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]] || die "跳跃端口段格式应为 起始-结束，如 28000-29000"
   _hop_lo="${BASH_REMATCH[1]}"; _hop_hi="${BASH_REMATCH[2]}"
   (( _hop_lo >= 1024 && _hop_hi <= 65535 && _hop_lo < _hop_hi )) \
     || die "跳跃端口段不合法: $HY2_HOP_RANGE（1024-65535，起始小于结束）"
