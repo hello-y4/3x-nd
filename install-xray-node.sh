@@ -54,7 +54,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.22"
+SCRIPT_VERSION="0.9.23"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -152,6 +152,7 @@ CLASH_FILE="/usr/x-nd-clash.yaml"
 ACME_VERSION="${ACME_VERSION:-3.1.8}"  # acme.sh 固定版本（官方 archive，无官方 sha256 文件，下载后记录实际哈希）
 SUB_USER="xnd-sub"
 UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
+XNODE_BIN="${XNODE_BIN:-/usr/local/bin/xnode}"
 ensure_sub_user() { # 订阅服务专用低权限系统用户（用户资产：卸载/回滚均保留不删，避免 uid 复用）
   id "$SUB_USER" >/dev/null 2>&1 && return 0
   log "创建订阅系统用户 $SUB_USER（保留不回滚删除，避免 uid 复用）"
@@ -169,6 +170,54 @@ apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary
   done
   [[ -f "$CERT_DIR/fullchain.pem" ]] && chmod 644 "$CERT_DIR/fullchain.pem"
   return 0
+}
+
+# 证书续期回调：兼容 SUB_MODE=off——只重启实际存在且运行中的脚本订阅服务，
+# 用户同名服务（无 x-nd 标记）/已停服务不碰（下次启动自然加载新证书）；
+# 权限恢复同理：xnd-sub 组不存在（关短链且未建用户）时 key 收回 600 root，不硬 chgrp 失败。
+build_reload_cmd() {
+  printf '%s' "if id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
+}
+xnode_is_ours() { # $1=路径；脚本生成的 xnode 带标记（旧版以运维快捷命令注释识别，升级不误备份自有文件）
+  [[ -f "$1" ]] && grep -qE '^# x-nd managed|^# x-nd 运维快捷命令' "$1"
+}
+backup_xnode_orig() { # 覆盖前持久备份非脚本所有的原 xnode 命令，卸载时恢复（不删用户命令）
+  [[ -e "$XNODE_BIN" ]] || return 0
+  xnode_is_ours "$XNODE_BIN" && return 0
+  mkdir -p "$CONFIG_DIR" || die "原 xnode 备份目录创建失败，已停止（不覆盖用户命令 $XNODE_BIN）"
+  if [[ -e "$CONFIG_DIR/xnode-orig" ]]; then
+    warn "原 xnode 已有持久备份 $CONFIG_DIR/xnode-orig，保留首次备份不覆盖"
+    return 0
+  fi
+  cp -a "$XNODE_BIN" "$CONFIG_DIR/xnode-orig" \
+    || die "原 xnode $XNODE_BIN 备份失败，已停止（不覆盖用户命令）"
+  log "原有命令 $XNODE_BIN 非 x-nd 所有，已持久备份到 $CONFIG_DIR/xnode-orig（卸载时恢复）"
+}
+restore_xnode_orig() { # 卸载恢复原 xnode；成功0失败1（备份保留由调用方处理）
+  [[ -e "$CONFIG_DIR/xnode-orig" ]] || return 1
+  cp -a "$CONFIG_DIR/xnode-orig" "$XNODE_BIN.tmp-xnd" && cmp -s "$CONFIG_DIR/xnode-orig" "$XNODE_BIN.tmp-xnd" \
+    && mv "$XNODE_BIN.tmp-xnd" "$XNODE_BIN" || { rm -f "$XNODE_BIN.tmp-xnd"; return 1; }
+}
+# crontab 合并恢复：$1=安装前快照 $2=当前 crontab；输出合并结果。
+# 只摘脚本新增的 acme --cron 行（超出原表同行数量的部分），保留安装期间外部新增行；
+# 原表有而当前缺失的行补回（脚本/外部删改不整表覆盖）。计数感知，重复行不误删。
+merge_crontab() {
+  awk '
+    NR==FNR { orig[$0]++; orig_avail[$0]++; origlines[++n]=$0; next }
+    { cur[$0]++; curlines[++m]=$0 }
+    END {
+      for (i=1;i<=m;i++) {
+        line=curlines[i]
+        if (index(line, "acme.sh") > 0 && line ~ /--cron/) {
+          if (orig_avail[line] > 0) { orig_avail[line]--; print line }
+          # 超出原表数量的 acme cron 行是脚本新增，摘掉
+        } else print line
+      }
+      for (i=1;i<=n;i++) {
+        line=origlines[i]
+        if (cur[line] > 0) cur[line]--; else print line
+      }
+    }' "$1" "$2"
 }
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
@@ -823,16 +872,23 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
 }
 # hop 链所有权：专属链名 XND_HOP（旧 XRAY_NODE_HOP 兼容清理）；完整结构=精确标记+单条 UDP REDIRECT，无多余规则
 hop_chain_owned() { # $1=iptables命令 $2=链名 [$3=预期REDIRECT端口，空=任意端口]
-  local _chain _rules
+  # 完整结构=精确标记+单条UDP REDIRECT；创建中间状态也可识别清理（标记先建）：
+  # 空链（仅专属名 XND_HOP）/只有标记/标记+REDIRECT。仅 REDIRECT 无标记无法证明归属，拒绝。
+  local _chain _rules _marker=0 _redir=0
   _chain="$("$1" -t nat -S "$2" 2>/dev/null)" || return 1
-  grep -qF -- "-A $2 -m comment --comment \"x-nd managed\"" <<<"$_chain" || return 1
+  grep -qF -- "-A $2 -m comment --comment \"x-nd managed\"" <<<"$_chain" && _marker=1
   if [[ -n "${3:-}" ]]; then
-    grep -qE "^-A $2 -p udp .* -j REDIRECT --to-ports $3\$" <<<"$_chain" || return 1
+    grep -qE "^-A $2 -p udp .* -j REDIRECT --to-ports $3\$" <<<"$_chain" && _redir=1
   else
-    grep -qE "^-A $2 -p udp .* -j REDIRECT --to-ports [0-9]+\$" <<<"$_chain" || return 1
+    grep -qE "^-A $2 -p udp .* -j REDIRECT --to-ports [0-9]+\$" <<<"$_chain" && _redir=1
   fi
   _rules="$(grep -c "^-A $2 " <<<"$_chain" || true)"
-  [[ "$_rules" == 2 ]]
+  case "$_rules" in
+    0) [[ "$2" == XND_HOP ]] ;;            # 创建中间状态：链已建、标记未加（专属名才认）
+    1) [[ "$_marker" == 1 ]] ;;            # 中间状态：只有标记，REDIRECT 未加/已清
+    2) [[ "$_marker" == 1 && "$_redir" == 1 ]] ;;
+    *) return 1 ;;
+  esac
 }
 backup_unit_orig() { # $1=unit文件名；覆盖前持久备份非脚本所有的同名 unit 及原 enabled/active 状态，卸载时恢复
   local _unit="$UNIT_DIR/$1" _orig="$CONFIG_DIR/unit-orig/$1" _svc="${1%.service}"
@@ -881,7 +937,7 @@ clean_hop_chain() { # $1=iptables命令 $2=链名；不存在/已清理0，清�
   local _all _refs _ext _own="-A PREROUTING -p udp -m comment --comment \"x-nd managed\" -j $2"
   # 全表查询失败 fail-closed：无法确认引用关系时绝不清链（不能把查不到当没有引用）
   _all="$("$1" -t nat -S 2>/dev/null)" || { warn "$1 -t nat -S 全表查询失败，无法确认链 $2 引用关系，停止清理"; return 1; }
-  grep -qE "^-N $2\$|^-A $2 " <<<"$_all" || return 0
+  grep -qE "^-N $2\$|^-A $2 " <<<"$_all" || "$1" -t nat -S "$2" >/dev/null 2>&1 || return 0
   hop_chain_owned "$1" "$2" || return 3
   # 查整个 nat 表所有引用（-j 与 -g 都算）；只豁免精确的脚本自有 PREROUTING 跳转，
   # 带相同 comment 的其他链引用仍是外部引用（保留整链，不 -F 破坏他人转发）
@@ -914,19 +970,26 @@ set -u
 HOP_MODE=$1
 HOP_HEAD_EOF
   cat <<'HOP_EOF'
-_chain_owned() { # $1=链名 [$2=预期端口] 完整结构：精确标记+单条UDP REDIRECT+无多余规则
+_chain_owned() { # $1=链名 [$2=预期端口] 完整结构或创建中间状态（空链仅专属名/只有标记/标记+REDIRECT）
   _c="$("$IPT" -t nat -S "$1" 2>/dev/null)" || return 1
-  grep -qF -- "-A $1 -m comment --comment \"x-nd managed\"" <<<"$_c" || return 1
+  _marker=0; _redir=0
+  grep -qF -- "-A $1 -m comment --comment \"x-nd managed\"" <<<"$_c" && _marker=1
   if [[ -n "${2:-}" ]]; then
-    grep -qE "^-A $1 -p udp .* -j REDIRECT --to-ports $2\$" <<<"$_c" || return 1
+    grep -qE "^-A $1 -p udp .* -j REDIRECT --to-ports $2\$" <<<"$_c" && _redir=1
   else
-    grep -qE "^-A $1 -p udp .* -j REDIRECT --to-ports [0-9]+\$" <<<"$_c" || return 1
+    grep -qE "^-A $1 -p udp .* -j REDIRECT --to-ports [0-9]+\$" <<<"$_c" && _redir=1
   fi
-  [[ "$(grep -c "^-A $1 " <<<"$_c" || true)" == 2 ]]
+  _rules="$(grep -c "^-A $1 " <<<"$_c" || true)"
+  case "$_rules" in
+    0) [[ "$1" == XND_HOP ]] ;;
+    1) [[ "$_marker" == 1 ]] ;;
+    2) [[ "$_marker" == 1 && "$_redir" == 1 ]] ;;
+    *) return 1 ;;
+  esac
 }
 _clean_chain() { # $1=链名；不存在/已清理0，清理失败1，外部引用保留整链2，非脚本所有3
   _all="$("$IPT" -t nat -S 2>/dev/null)" || { echo "[x] $IPT -t nat -S 全表查询失败，无法确认链 $1 引用关系，停止清理" >&2; return 1; }
-  grep -qE "^-N $1\$|^-A $1 " <<<"$_all" || return 0
+  grep -qE "^-N $1\$|^-A $1 " <<<"$_all" || "$IPT" -t nat -S "$1" >/dev/null 2>&1 || return 0
   _chain_owned "$1" || return 3
   _refs="$(grep -E -- " -[jg] $1( |\$)" <<<"$_all" || true)"
   _ext="$(grep -vxF -- "-A PREROUTING -p udp -m comment --comment \"x-nd managed\" -j $1" <<<"$_refs" || true)"
@@ -974,8 +1037,9 @@ HOP_EOF
     exit 1
   fi
   "\$IPT" -t nat -N XND_HOP || exit 1
-  "\$IPT" -t nat -A XND_HOP -p udp --dport ${2/-/:} -j REDIRECT --to-ports $3 || exit 1
+  # 标记先建：创建中断留下的空链/只有标记半成品可识别归属并清理；无目标标记规则不截断转发
   "\$IPT" -t nat -A XND_HOP -m comment --comment "x-nd managed" || exit 1
+  "\$IPT" -t nat -A XND_HOP -p udp --dport ${2/-/:} -j REDIRECT --to-ports $3 || exit 1
   "\$IPT" -t nat -A PREROUTING -p udp -m comment --comment "x-nd managed" -j XND_HOP || exit 1
   _chain_owned XND_HOP $3 || exit 1
   "\$IPT" -t nat -S PREROUTING 2>/dev/null | grep -qF -- '-m comment --comment "x-nd managed" -j XND_HOP' || exit 1
@@ -1132,13 +1196,19 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
     if [[ -n "$_cc" ]]; then _rb_run "拥塞控制恢复 $_cc" sysctl -w "net.ipv4.tcp_congestion_control=$_cc"; else warn "回滚：原拥塞控制未取得，跳过恢复不猜值"; fi
     if [[ -n "$_qd" ]]; then _rb_run "qdisc 恢复 $_qd" sysctl -w "net.core.default_qdisc=$_qd"; else warn "回滚：原 qdisc 未取得，跳过恢复不猜值"; fi
   fi
-  # 外部修改：root crontab（acme cron）恢复安装前内容；原无则只删 acme 行
+  # 外部修改：root crontab 合并恢复——只摘脚本新增 acme cron 行、补回原表缺失行，
+  # 不整表覆盖安装期间外部新增/修改的行
   if [[ -f "$ROLLBACK_DIR/root-crontab.state" ]] && command -v crontab >/dev/null; then
-    if grep -qx existed "$ROLLBACK_DIR/root-crontab.state"; then
-      crontab "$ROLLBACK_DIR/root-crontab" 2>/dev/null || _rb_fail "root crontab 恢复"
-    elif crontab -l >/dev/null 2>&1; then
-      crontab -l 2>/dev/null | grep -v '\.acme\.sh/acme\.sh' | crontab - 2>/dev/null \
-        || _rb_fail "root crontab acme 行清理"
+    crontab -l >"$ROLLBACK_DIR/root-crontab.current" 2>/dev/null || : >"$ROLLBACK_DIR/root-crontab.current"
+    if merge_crontab "$ROLLBACK_DIR/root-crontab" "$ROLLBACK_DIR/root-crontab.current" \
+         >"$ROLLBACK_DIR/root-crontab.merged" 2>/dev/null; then
+      if [[ -s "$ROLLBACK_DIR/root-crontab.merged" ]]; then
+        crontab "$ROLLBACK_DIR/root-crontab.merged" 2>/dev/null || _rb_fail "root crontab 合并恢复"
+      else
+        crontab -r 2>/dev/null || true
+      fi
+    else
+      _rb_fail "root crontab 合并计算"
     fi
   fi
   # 外部修改：CF DNS A 记录恢复原内容；本次新建则删除
@@ -1560,6 +1630,27 @@ MOCK_EOF
   fi
   grep -q 'to-ports 9999' "$_mock_dir/state/iptables-XND_HOP.rules" \
     || die "self-test 失败：hop 误删外国同名链"
+  # 创建中间状态故障注入：只有标记（REDIRECT 未加）+标记跳转，off 必须能清理
+  for _p in iptables ip6tables; do
+    printf '%s\n' '-A XND_HOP -m comment --comment "x-nd managed"' >"$_mock_dir/state/$_p-XND_HOP.rules"
+    printf '%s\n' '-A PREROUTING -p udp -m comment --comment "x-nd managed" -j XND_HOP' >"$_mock_dir/state/$_p-PREROUTING.rules"
+    rm -f "$_mock_dir/state/$_p-XRAY_NODE_HOP.rules" "$_mock_dir/state/$_p-CUSTOM.rules"
+  done
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop-off.sh" >/dev/null \
+    || die "self-test 失败：hop 只有标记半成品链未清理"
+  [[ ! -f "$_mock_dir/state/iptables-XND_HOP.rules" ]] \
+    || die "self-test 失败：hop 只有标记半成品链残留"
+  # 中间状态：空链（-N 后中断），off 必须能清理；on 必须能重建完整
+  for _p in iptables ip6tables; do : >"$_mock_dir/state/$_p-XND_HOP.rules"; : >"$_mock_dir/state/$_p-PREROUTING.rules"; done
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop.sh" >/dev/null \
+    || die "self-test 失败：hop 空链半成品上重建失败"
+  grep -q 'REDIRECT --to-ports 8443' "$_mock_dir/state/iptables-XND_HOP.rules" \
+    || die "self-test 失败：hop 空链重建缺 REDIRECT"
+  for _p in iptables ip6tables; do : >"$_mock_dir/state/$_p-XND_HOP.rules"; : >"$_mock_dir/state/$_p-PREROUTING.rules"; done
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop-off.sh" >/dev/null \
+    || die "self-test 失败：hop 空链半成品未清理"
+  [[ ! -f "$_mock_dir/state/iptables-XND_HOP.rules" ]] \
+    || die "self-test 失败：hop 空链半成品残留"
   rm -rf "$_mock_dir"
   log "self-test hop iptables mock 通过（创建/幂等/只删标记/外国链保留）"
   _xray_bin=""
@@ -1637,6 +1728,41 @@ MOCK_EOF
   grep -q 'enable xray-node' "$_utest/calls" && grep -q 'restart xray-node' "$_utest/calls" \
     || die "self-test 失败：原 unit enabled/active 状态未恢复"
   rm -rf "$_utest"
+  # 故障注入：原 xnode 持久备份与卸载恢复（用户命令不被覆盖丢失/误删）
+  _xtest="$(mktemp -d)"; mkdir -p "$_xtest/etc" "$_xtest/bin"
+  printf '#!/usr/bin/env bash\necho user-xnode\n' >"$_xtest/bin/xnode"; chmod 755 "$_xtest/bin/xnode"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" backup_xnode_orig ) \
+    || die "self-test 失败：原 xnode 备份失败"
+  [[ -f "$_xtest/etc/xnode-orig" ]] || die "self-test 失败：原 xnode 未持久备份"
+  printf '#!/usr/bin/env bash\n# x-nd managed\necho script\n' >"$_xtest/bin/xnode"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" backup_xnode_orig ) \
+    || die "self-test 失败：脚本 xnode 重跑备份判断失败"
+  grep -q 'user-xnode' "$_xtest/etc/xnode-orig" \
+    || die "self-test 失败：原 xnode 备份被脚本版本覆盖"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" restore_xnode_orig ) \
+    || die "self-test 失败：原 xnode 恢复失败"
+  grep -q 'user-xnode' "$_xtest/bin/xnode" || die "self-test 失败：卸载未恢复原 xnode"
+  rm -rf "$_xtest"
+  # 故障注入：crontab 合并恢复保留外部新增行、只摘脚本 acme cron 行、补回原行
+  _ctest="$(mktemp -d)"
+  printf '%s\n' '0 3 * * * /usr/bin/backup' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' >"$_ctest/orig"
+  printf '%s\n' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' \
+    '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' \
+    '30 4 * * * /opt/external-job' >"$_ctest/cur"
+  merge_crontab "$_ctest/orig" "$_ctest/cur" >"$_ctest/merged"
+  [[ "$(grep -c -- '--cron' "$_ctest/merged")" == 1 ]] \
+    || die "self-test 失败：crontab 合并未只摘脚本新增 acme 行"
+  grep -q 'external-job' "$_ctest/merged" \
+    || die "self-test 失败：crontab 合并覆盖了安装期间外部新增行"
+  grep -q '/usr/bin/backup' "$_ctest/merged" \
+    || die "self-test 失败：crontab 合并未补回原表行"
+  rm -rf "$_ctest"
+  # 续期回调：SUB_MODE=off 兼容（只重启运行中的脚本订阅服务，权限按组存在与否）
+  _rcmd="$(build_reload_cmd)"
+  grep -q 'is-active --quiet xray-node-sub' <<<"$_rcmd" \
+    || die "self-test 失败：续期回调未按订阅服务实际状态重启"
+  grep -q 'restart xray-node xray-node-sub' <<<"$_rcmd" \
+    && die "self-test 失败：续期回调仍无条件重启订阅服务"
   log "self-test 回滚行为测试通过（普通模式函数定义 + die 故障注入真恢复 + 失败保留快照/BBR备份/unit状态）"
   # 静态断言：先剔除断言行本身再 grep，防字符串只出现在断言里假阳性
   _self_src="$(mktemp)"; grep -v 'self-test 失败' "$0" >"$_self_src"
@@ -1741,7 +1867,11 @@ MOCK_EOF
   grep -q '_prune_hits(now, 64)' "$_self_src" || die "self-test 失败：限流清理非增量"
   grep -q 'cert_covers_host "$CERT_DIR/fullchain.pem" "$NODE_HOST"' "$_self_src" || die "self-test 失败：订阅 HTTPS 未校验 SAN 覆盖"
   grep -q '仅 IPv4 跳跃，IPv6 未生效' "$_self_src" || die "self-test 失败：汇总未明示仅 IPv4 跳跃"
-  grep -q '证书续期后权限/服务重启失败' "$_self_src" || die "self-test 失败：续期 reloadcmd 失败未明示"
+  grep -q '证书续期后服务重启失败' "$_self_src" || die "self-test 失败：续期 reloadcmd 失败未明示"
+  grep -q 'build_reload_cmd' "$_self_src" || die "self-test 失败：续期回调未兼容 SUB_MODE=off"
+  grep -q 'backup_xnode_orig' "$_self_src" && grep -q 'xnode-orig' "$_self_src" || die "self-test 失败：原 xnode 未持久备份"
+  grep -q 'merge_crontab' "$_self_src" || die "self-test 失败：crontab 回滚未合并恢复"
+  grep -q '无独立签名认证' "$_self_src" || die "self-test 失败：供应链校验边界未明示"
   _fn_line="$(grep -n '^on_install_error()' "$_self_src" | cut -d: -f1)"
   _warp_line="$(grep -n 'SELF_TEST_WARP" == 1' "$_self_src" | head -1 | cut -d: -f1)"
   [[ -n "$_fn_line" && -n "$_warp_line" && "$_fn_line" -lt "$_warp_line" ]] \
@@ -1930,11 +2060,23 @@ do_uninstall() {
     fi
   fi
   rm -rf /usr/local/xray-node || _un_fails+=("删除 /usr/local/xray-node 失败，文件可能残留")
-  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml /usr/local/bin/xnode \
-    || _un_fails+=("删除汇总/Clash/xnode 失败，文件可能残留")
+  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml \
+    || _un_fails+=("删除汇总/Clash 失败，文件可能残留")
+  # xnode：有接管备份恢复原命令；脚本生成的删；无标记无备份是用户命令保留不动
+  if [[ -e /etc/xray-node/xnode-orig ]]; then
+    if restore_xnode_orig; then
+      log "已恢复安装前原有命令 $XNODE_BIN"
+    else
+      _un_fails+=("原 xnode 恢复失败，备份保留在 /etc/xray-node/xnode-orig")
+    fi
+  elif xnode_is_ours "$XNODE_BIN"; then
+    rm -f "$XNODE_BIN" || _un_fails+=("删除脚本 xnode 失败，文件可能残留")
+  elif [[ -e "$XNODE_BIN" ]]; then
+    warn "命令 $XNODE_BIN 无 x-nd 标记且无接管备份，视为用户命令保留不动"
+  fi
   if (( ${#_un_fails[@]} > 0 )); then
     # 任一恢复失败：保留 /etc/xray-node 中的恢复备份，不无条件删除
-    warn "卸载有 ${#_un_fails[@]} 项恢复未完成，恢复备份保留在 /etc/xray-node（unit-orig/、bbr-prev.txt、bbr-conf-orig.txt），手动恢复后自行删除该目录："
+    warn "卸载有 ${#_un_fails[@]} 项恢复未完成，恢复备份保留在 /etc/xray-node（unit-orig/、xnode-orig、bbr-prev.txt、bbr-conf-orig.txt），手动恢复后自行删除该目录："
     printf '  - %s\n' "${_un_fails[@]}" >&2
     return 1
   fi
@@ -2374,7 +2516,7 @@ for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" 
           "$BBR_CONF" \
           /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
           /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml \
-          /usr/local/bin/xnode "$CONFIG_DIR/unit-orig" \
+          /usr/local/bin/xnode "$CONFIG_DIR/unit-orig" "$CONFIG_DIR/xnode-orig" \
           /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-xnd; do
   _rb_add "$_f"
 done
@@ -2627,7 +2769,7 @@ elif [[ "$IP_MODE" == 1 ]]; then
       /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
         --key-file "$CERT_DIR/key.pem" \
         --fullchain-file "$CERT_DIR/fullchain.pem" \
-        --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem && systemctl restart xray-node xray-node-sub || { echo \"[x] 证书续期后权限/服务重启失败，请手动检查 xray-node 与 xray-node-sub\" >&2; exit 1; }" && _ip_cert_ok=1 && CERT_OK=1
+        --reloadcmd "$(build_reload_cmd)" && _ip_cert_ok=1 && CERT_OK=1
     fi
   fi
   if [[ "$_ip_cert_ok" == 1 ]]; then
@@ -2668,11 +2810,11 @@ else
   /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem && systemctl restart xray-node xray-node-sub || { echo \"[x] 证书续期后权限/服务重启失败，请手动检查 xray-node 与 xray-node-sub\" >&2; exit 1; }" \
+    --reloadcmd "$(build_reload_cmd)" \
   || /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" --ecc \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem && systemctl restart xray-node xray-node-sub || { echo \"[x] 证书续期后权限/服务重启失败，请手动检查 xray-node 与 xray-node-sub\" >&2; exit 1; }" \
+    --reloadcmd "$(build_reload_cmd)" \
   || die "证书安装失败"
   CERT_OK=1
 fi
@@ -2716,7 +2858,8 @@ if [[ "$XRAY_VERSION" == latest ]]; then
 fi
 log "安装 Xray-core $XRAY_VERSION ($XRAY_ARCH)"
 _xray_pkg="Xray-linux-$XRAY_ARCH.zip"
-# SHA256 与安装包同源（同一 release），只能防下载损坏，不能独立证明来源；官方无独立签名渠道时以此为准
+# 供应链边界：Xray 官方 release 只提供同源 .dgst（SHA2-256），无独立签名材料可验；
+# 同源校验只能防下载损坏/截断，不能独立证明发布来源。acme.sh 同理：固定版本+结构检查+哈希记录。
 curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$TMPDIR_WORK/xray.zip" \
   "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg"
 curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -o "$TMPDIR_WORK/xray.zip.dgst" \
@@ -2726,7 +2869,7 @@ _expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zi
 [[ -n "$_expected" ]] || die "Xray 校验和文件格式无法识别，已停止安装（不跳过校验）"
 _actual="$(sha256sum "$TMPDIR_WORK/xray.zip" | awk '{print $1}')"
 [[ "$_expected" == "$_actual" ]] || die "Xray 安装包校验和不匹配，已停止"
-log "安装包校验和验证通过"
+log "安装包校验和验证通过（同源 .dgst 校验防下载损坏，非独立签名认证）"
 mkdir -p "$TMPDIR_WORK/xray-pkg"
 unzip -o -q "$TMPDIR_WORK/xray.zip" -d "$TMPDIR_WORK/xray-pkg"
 [[ -x "$TMPDIR_WORK/xray-pkg/xray" ]] || die "Xray 安装包结构异常"
@@ -3044,14 +3187,17 @@ ${XHTTP_SUMMARY}${HY2_SUMMARY}${HOP_SUMMARY:+$HOP_SUMMARY
 }配置文件:   $CONFIG_DIR/config.json
 Clash 配置: $CLASH_FILE
 ${SUB_SUMMARY}自检:       $SELF_CHECK
+供应链:     Xray 同源 .dgst sha256 校验、acme.sh 固定版本 $ACME_VERSION；均为防损坏/防漂移，无独立签名认证
 服务:       systemctl status xray-node
 
 v2rayN 订阅:
 $LINKS_BLOCK
 EOF
 chmod 600 "$SUMMARY"
-cat >/usr/local/bin/xnode <<'XNODE_EOF'
+backup_xnode_orig
+cat >"$XNODE_BIN" <<'XNODE_EOF'
 #!/usr/bin/env bash
+# x-nd managed
 # x-nd 运维快捷命令
 set -uo pipefail
 SUMMARY="/usr/x-nd-summary.txt"
@@ -3089,7 +3235,7 @@ case "${1:-info}" in
     ;;
 esac
 XNODE_EOF
-chmod 755 /usr/local/bin/xnode
+chmod 755 "$XNODE_BIN"
 
 ui_title "完成：订阅"
 cat <<EOF
