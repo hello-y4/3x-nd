@@ -54,7 +54,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.27"
+SCRIPT_VERSION="0.9.28"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -160,7 +160,15 @@ ensure_sub_user() { # 订阅服务专用低权限系统用户（用户资产：�
     || useradd --system --no-create-home --shell /bin/false "$SUB_USER" \
     || die "创建订阅服务用户 $SUB_USER 失败"
 }
+check_config_dirs_not_symlink() { # CONFIG_DIR/CERT_DIR 为符号链接时 fail-closed：权限/回滚/删除都会跟随到目标目录，元数据无法完整备份恢复，拒绝继续
+  local _d
+  for _d in "$CONFIG_DIR" "$CERT_DIR"; do
+    [[ -L "$_d" ]] && die "$_d 是符号链接（指向 $(readlink "$_d" 2>/dev/null || echo 未知)），拒绝继续以免权限修改/回滚/卸载误伤目标目录；请改为真实目录后重跑"
+  done
+  return 0
+}
 apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary/config 仍 600 root
+  check_config_dirs_not_symlink
   if [[ "${SUB_MODE:-on}" == off ]]; then
     # 关短链完整回收：不建用户；订阅凭据文件与私钥收回 root:root 600，
     # 配置/证书目录收回 root:root 700，xnd-sub 不再能读旧订阅凭据
@@ -200,8 +208,19 @@ backup_xnode_orig() { # 覆盖前持久备份非脚本所有的原 xnode 命令�
   xnode_is_ours "$XNODE_BIN" && return 0
   mkdir -p "$CONFIG_DIR" || die "原 xnode 备份目录创建失败，已停止（不覆盖用户命令 $XNODE_BIN）"
   if [[ -e "$CONFIG_DIR/xnode-orig" || -L "$CONFIG_DIR/xnode-orig" ]]; then
-    warn "原 xnode 已有持久备份 $CONFIG_DIR/xnode-orig，保留首次备份不覆盖"
-    return 0
+    # 已有首次备份且当前 xnode 又变成非脚本所有的用户命令（与首次备份不同）：
+    # 继续覆盖会丢失这个新命令且卸载只恢复首次备份，拒绝覆盖要求人工处理
+    if [[ -L "$XNODE_BIN" && -L "$CONFIG_DIR/xnode-orig" \
+          && "$(readlink "$XNODE_BIN")" == "$(readlink "$CONFIG_DIR/xnode-orig")" ]]; then
+      warn "原 xnode 已有持久备份且当前命令与首次备份相同，保留首次备份"
+      return 0
+    fi
+    if [[ -f "$XNODE_BIN" && ! -L "$XNODE_BIN" && -f "$CONFIG_DIR/xnode-orig" && ! -L "$CONFIG_DIR/xnode-orig" ]] \
+       && cmp -s "$XNODE_BIN" "$CONFIG_DIR/xnode-orig"; then
+      warn "原 xnode 已有持久备份且当前命令与首次备份相同，保留首次备份"
+      return 0
+    fi
+    die "已有首次备份 $CONFIG_DIR/xnode-orig，但当前 $XNODE_BIN 已变为非 x-nd 所有的用户命令，拒绝覆盖以免丢失；请先移走当前命令，或确认后删除首次备份再重跑"
   fi
   cp -a "$XNODE_BIN" "$CONFIG_DIR/xnode-orig" \
     || die "原 xnode $XNODE_BIN 备份失败，已停止（不覆盖用户命令）"
@@ -1290,6 +1309,7 @@ _rb_add() { # $1=路径（文件/目录/symlink）；manifest: 存在|权限|序
   fi
 }
 _rb_add_dir_meta() { # $1=目录；只记属主/属组/权限（类型D，权限字段 mode@uid@gid），不复制整棵目录
+  [[ -L "$1" ]] && die "$1 是符号链接，目录元数据无法完整备份恢复，拒绝继续（fail-closed）；请改为真实目录后重跑"
   _rb_idx=$((_rb_idx+1))
   if [[ -d "$1" && ! -L "$1" ]]; then
     echo "1|$(stat -c '%a@%u@%g' "$1" 2>/dev/null || echo '755@0@0')|$_rb_idx|D|$1" >>"$ROLLBACK_DIR/manifest"
@@ -1531,10 +1551,10 @@ fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
   _sc_fail=0 _sc_pid="" _sc_tmp="" _sc_pass_n=0 _sc_fail_n=0 _sc_timeout_n=0 _sc_notrun_n=0 _sc_start=$SECONDS
-  # 总预算按最坏耗时重算：8 个 dry-run × 单场景上限 12s + 订阅实测 60s
-  # （启动/就绪等待 + 200/404 + 限速循环 30s）；SCEN_TOTAL_TIMEOUT 可覆盖
-  _sc_per=12 _sc_dry_n=8 _sc_sub_budget=60
-  _sc_budget="${SCEN_TOTAL_TIMEOUT:-$((_sc_dry_n * _sc_per + _sc_sub_budget))}"
+  # 总预算按最坏耗时重算：8 个 dry-run ×（单场景上限 12s + timeout -k 2 宽限）
+  # + 订阅实测 60s（启动/就绪等待 + 200/404 + 限速循环 30s）；SCEN_TOTAL_TIMEOUT 可覆盖
+  _sc_per=12 _sc_kill_grace=2 _sc_dry_n=8 _sc_sub_budget=60
+  _sc_budget="${SCEN_TOTAL_TIMEOUT:-$((_sc_dry_n * (_sc_per + _sc_kill_grace) + _sc_sub_budget))}"
   _sc_total_deadline=$((SECONDS + _sc_budget))
   _sc_cleanup() { # 统一清理：无论正常/失败/中断都杀后台订阅进程并删临时目录
     [[ -n "${_sc_pid:-}" ]] && { kill "$_sc_pid" 2>/dev/null || true; wait "$_sc_pid" 2>/dev/null || true; _sc_pid=""; }
@@ -1554,7 +1574,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     local _capped=0
     if (( _remain > _sc_per )); then _remain=$_sc_per; else _capped=1; fi
     # timeout -k：TERM 后 2s 仍不退则 KILL，确保超时子进程确实退出不残留阻塞后续场景
-    _out="$(timeout -k 2 "${_remain}s" env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
+    _out="$(timeout -k "$_sc_kill_grace" "${_remain}s" env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
     _dur=$((SECONDS - _t0))
     _out="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$_out")"
     if [[ "$_sc_rc" == 124 || "$_sc_rc" == 137 ]]; then
@@ -1994,6 +2014,25 @@ MOCK_EOF
   [[ -L "$_xtest/bin/xnode" && "$(readlink "$_xtest/bin/xnode")" == "$_xtest/bin/no-such-target" ]] \
     || die "self-test 失败：卸载未恢复悬空 xnode 链接"
   rm -rf "$_xtest"
+  # 故障注入：首次备份后用户再次替换 xnode 为自己命令，重装拒绝覆盖、卸载恢复首次备份
+  _xtest="$(mktemp -d)"; mkdir -p "$_xtest/etc" "$_xtest/bin"
+  printf '#!/usr/bin/env bash\necho user-v1\n' >"$_xtest/bin/xnode"; chmod 755 "$_xtest/bin/xnode"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" install_xnode ) >/dev/null 2>&1 \
+    || die "self-test 失败：xnode 首次安装失败"
+  grep -q 'user-v1' "$_xtest/etc/xnode-orig" || die "self-test 失败：xnode 首次备份内容错误"
+  printf '#!/usr/bin/env bash\necho user-v2\n' >"$_xtest/bin/xnode"; chmod 755 "$_xtest/bin/xnode"
+  if ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" install_xnode ) >/dev/null 2>&1; then
+    die "self-test 失败：已有备份时覆盖了用户后来替换的 xnode 命令"
+  fi
+  grep -q 'user-v2' "$_xtest/bin/xnode" || die "self-test 失败：拒绝覆盖后用户新 xnode 内容被改"
+  grep -q 'user-v1' "$_xtest/etc/xnode-orig" || die "self-test 失败：首次 xnode 备份被新命令覆盖"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" restore_xnode_orig ) \
+    || die "self-test 失败：首次备份后用户替换场景卸载恢复失败"
+  grep -q 'user-v1' "$_xtest/bin/xnode" || die "self-test 失败：卸载未恢复首次备份的原 xnode"
+  # 当前命令与首次备份相同（用户手动恢复原命令）时允许继续，不误报
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" backup_xnode_orig ) >/dev/null 2>&1 \
+    || die "self-test 失败：当前 xnode 与首次备份相同时误拒绝"
+  rm -rf "$_xtest"
   # 故障注入：crontab 合并恢复保留外部新增行、只摘脚本 acme cron 行、补回原行
   _ctest="$(mktemp -d)"
   printf '%s\n' '0 3 * * * /usr/bin/backup' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' >"$_ctest/orig"
@@ -2081,6 +2120,36 @@ MOCK_EOF
     fi
   done
   rm -rf "$_ptest"
+  # 升级场景：旧订阅 on 安装后改单 XHTTP（NEED_CERT=0）+ 关订阅，旧凭据权限仍须回收
+  _ptest="$(mktemp -d)"; mkdir -p "$_ptest/etc" "$_ptest/cert"
+  for _pf in sub.txt clash.yaml sub.env; do echo old-cred >"$_ptest/etc/$_pf"; chmod 640 "$_ptest/etc/$_pf"; done
+  echo old-key >"$_ptest/cert/key.pem"; chmod 640 "$_ptest/cert/key.pem"
+  chmod 750 "$_ptest/etc" "$_ptest/cert"
+  ( NEED_CERT=0 NODE_MODE=xhttp SUB_MODE=off CONFIG_DIR="$_ptest/etc" CERT_DIR="$_ptest/cert" apply_sub_perms )
+  for _pf in "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; do
+    [[ "$(stat -c %a "$_pf")" == 600 ]] \
+      || die "self-test 失败：单 XHTTP 关订阅（无证书）未回收旧订阅凭据权限 $_pf"
+  done
+  [[ "$(stat -c %a "$_ptest/etc")" == 700 && "$(stat -c %a "$_ptest/cert")" == 700 ]] \
+    || die "self-test 失败：单 XHTTP 关订阅未回收旧订阅目录权限"
+  rm -rf "$_ptest"
+  # 目录符号链接 fail-closed：CONFIG_DIR/CERT_DIR 为链接时拒绝且目标权限不变
+  _ltest="$(mktemp -d)"; mkdir -p "$_ltest/real-etc" "$_ltest/real-cert" "$_ltest/etc" "$_ltest/work/rollback"
+  chmod 751 "$_ltest/real-etc" "$_ltest/real-cert"
+  ln -s "$_ltest/real-etc" "$_ltest/etc-link"
+  if ( SUB_MODE=off CONFIG_DIR="$_ltest/etc-link" CERT_DIR="$_ltest/real-cert" apply_sub_perms ) >/dev/null 2>&1; then
+    die "self-test 失败：CONFIG_DIR 符号链接未 fail-closed"
+  fi
+  ln -s "$_ltest/real-cert" "$_ltest/cert-link"
+  if ( SUB_MODE=off CONFIG_DIR="$_ltest/etc" CERT_DIR="$_ltest/cert-link" apply_sub_perms ) >/dev/null 2>&1; then
+    die "self-test 失败：CERT_DIR 符号链接未 fail-closed"
+  fi
+  if ( ROLLBACK_DIR="$_ltest/work/rollback" _rb_idx=0; : >"$_ltest/work/rollback/manifest"; _rb_add_dir_meta "$_ltest/etc-link" ) >/dev/null 2>&1; then
+    die "self-test 失败：目录符号链接入回滚 manifest 未 fail-closed"
+  fi
+  [[ "$(stat -c %a "$_ltest/real-etc")" == 751 && "$(stat -c %a "$_ltest/real-cert")" == 751 ]] \
+    || die "self-test 失败：符号链接目录目标权限被跟随修改"
+  rm -rf "$_ltest"
   # 目录元数据回滚：CONFIG_DIR/CERT_DIR 属主属组权限经 EXIT 回滚恢复到安装前
   _dtest="$(mktemp -d)"; mkdir -p "$_dtest/etc" "$_dtest/etc/cert" "$_dtest/work/rollback" "$_dtest/bin"
   printf '#!/bin/sh\nexit 0\n' >"$_dtest/bin/systemctl"; chmod +x "$_dtest/bin/systemctl"
@@ -2250,12 +2319,15 @@ MOCK_EOF
   grep -q '拒绝以 HTTP 明文传输订阅凭据' "$_self_src" || die "self-test 失败：订阅可能 HTTP 明文"
   grep -q '_existing_count' "$_self_src" || die "self-test 失败：多条 A 记录未处理"
   grep -q '未查到 AAAA' "$_self_src" || die "self-test 失败：下行域名缺 AAAA 检查"
-  grep -q 'SCEN_TOTAL_TIMEOUT' "$_self_src" && grep -q '_sc_dry_n \* _sc_per + _sc_sub_budget' "$_self_src" || die "self-test 失败：场景总预算未按场景数×上限+订阅重算"
+  grep -q 'SCEN_TOTAL_TIMEOUT' "$_self_src" && grep -q '_sc_dry_n \* (_sc_per + _sc_kill_grace) + _sc_sub_budget' "$_self_src" || die "self-test 失败：场景总预算未按场景数×上限+订阅重算"
   grep -q '场景未执行' "$_self_src" && grep -q '_sc_timeout_n' "$_self_src" || die "self-test 失败：场景结果未区分失败/超时/未执行"
   grep -qF '|| -f "$BBR_PREV" || -f "$BBR_ORIG"' "$_self_src" || die "self-test 失败：BBR_MODE=off 未按备份记录判断恢复"
   grep -q '_rb_add_dir_meta "$CERT_DIR"' "$_self_src" && grep -q '_rb_add_dir_meta "$CONFIG_DIR"' "$_self_src" || die "self-test 失败：配置/证书目录未入回滚 manifest"
   if grep -q 'cat >"$XNODE_BIN"' "$_self_src"; then die "self-test 失败：xnode 仍直接重定向写入（符号链接写穿）"; fi
   grep -q '清理后仍存活' "$_self_src" || die "self-test 失败：场景测试缺残留进程检查"
+  grep -q '关订阅无条件回收旧订阅凭据' "$_self_src" || die "self-test 失败：SUB_MODE=off 权限回收仍依赖 NEED_CERT"
+  grep -q 'check_config_dirs_not_symlink' "$_self_src" || die "self-test 失败：CONFIG_DIR/CERT_DIR 符号链接未 fail-closed"
+  grep -q '已变为非 x-nd 所有的用户命令，拒绝覆盖' "$_self_src" || die "self-test 失败：已有 xnode 备份时仍可能覆盖用户新命令"
   grep -q '无独立签名认证' "$_self_src" || die "self-test 失败：供应链校验边界未明示"
   _fn_line="$(grep -n '^on_install_error()' "$_self_src" | cut -d: -f1)"
   _warp_line="$(grep -n 'SELF_TEST_WARP" == 1' "$_self_src" | head -1 | cut -d: -f1)"
@@ -2388,6 +2460,7 @@ SYSCTL_EOF
   log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
 }
 do_uninstall() {
+  check_config_dirs_not_symlink # 符号链接目录卸载会误删目标内容，fail-closed
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
   echo "将删除：服务 xray-node / xray-node-sub / xray-node-hop、/usr/local/xray-node、/etc/xray-node、汇总与 Clash 配置、BBR 配置、跳跃规则"
   echo "保留：acme.sh 证书、订阅系统用户 xnd-sub（避免 uid 复用，不删）"
@@ -2881,6 +2954,7 @@ check_port_free() { # $1=tcp|udp $2=端口 $3=名称
 [[ "$NEED_HY2" == 1 ]] && check_port_free udp "$HY2_PORT" "Hy2 端口"
 [[ "$SUB_MODE" == on ]] && check_port_free tcp "$SUB_PORT" "订阅端口"
 
+check_config_dirs_not_symlink # 快照/任何修改之前 fail-closed，防回滚写穿符号链接目标目录
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 INSTALL_STARTED=1
@@ -3219,7 +3293,11 @@ else
   || die "证书安装失败"
   CERT_OK=1
 fi
-if [[ "$NEED_CERT" == 1 && -f "$CERT_DIR/key.pem" ]]; then
+if [[ "$SUB_MODE" == off ]]; then
+  # 关订阅无条件回收旧订阅凭据/目录权限：不依赖 NEED_CERT（单 XHTTP 无证书时
+  # 旧订阅 on 安装留下的 640/750 也必须收回，xnd-sub 不得继续读旧凭据）
+  apply_sub_perms
+elif [[ "$NEED_CERT" == 1 && -f "$CERT_DIR/key.pem" ]]; then
   # key 组读（xnd-sub 订阅服务降权后仍可读 HTTPS 证书；xray 主服务 root 不受影响）
   apply_sub_perms
 fi
@@ -3553,6 +3631,7 @@ $([[ "${SUB_INSECURE:-0}" == 1 ]] && echo "订阅证书:   自签/不覆盖域�
 "
   log "订阅短链已开启并自测通过（$SUB_SCHEME，TCP $SUB_PORT）"
 else
+  apply_sub_perms # 关订阅收尾再回收一次（幂等），确保旧订阅文件/目录权限不残留
   # 关订阅也要保护同名 unit：非脚本所有的用户服务不停止/禁用/删除，先接管备份再保留不动
   if [[ -e /etc/systemd/system/xray-node-sub.service || -L /etc/systemd/system/xray-node-sub.service ]] \
      && { [[ -L /etc/systemd/system/xray-node-sub.service ]] || ! grep -q '^# x-nd managed' /etc/systemd/system/xray-node-sub.service; } \
