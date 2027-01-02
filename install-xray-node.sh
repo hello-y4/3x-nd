@@ -39,6 +39,9 @@
 #   BBR_MODE      BBR 拥塞控制 on | off，默认 on
 #   ROUTING_MODE  full | none，默认 full
 #   XRAY_VERSION  默认 latest，可填 v26.12.22
+#   XRAY_SHA256   可选，Xray 安装包 zip 的预期 sha256（64 位 hex）；设了则强制校验，不匹配停装
+#   ACME_SHA256   可选，acme.sh 下载包 tar.gz 的预期 sha256（64 位 hex）；设了则强制校验，不匹配停装
+#                 （两者为用户自备可信预期值时的额外钉死；不设仍只有同源哈希/记录，非独立签名认证）
 #   SUB_MODE      订阅短链服务 on | off，默认 on
 #   SUB_PORT      订阅端口（回车随机分配）
 #   SUB_PATH      v2rayN 短链路径（自定义 / 回车随机 16 位）
@@ -53,7 +56,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.31"
+SCRIPT_VERSION="0.9.32"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -66,7 +69,7 @@ for arg in "$@"; do
     --self-test-warp) SELF_TEST_WARP=1 ;;
     --self-test-scenarios) SELF_TEST_SCENARIOS=1 ;;
     --self-test-lifecycle) SELF_TEST_LIFECYCLE=1 ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
 done
@@ -149,6 +152,16 @@ rand_port() { # 20000-59999 随机端口（/dev/urandom）
   printf '%s' $(( 20000 + _n % 40000 ))
 }
 rand_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+verify_pinned_sha256() { # $1=名称 $2=文件 $3=用户预期 sha256（可空）；设了就强制校验，不匹配/格式错 die
+  [[ -n "${3:-}" ]] || return 0
+  [[ "$3" =~ ^[A-Fa-f0-9]{64}$ ]] || die "$1 强制校验值不是 64 位 hex sha256，已停止安装"
+  local _pin_actual _pin_expected
+  _pin_actual="$(sha256sum "$2" | awk '{print $1}')"
+  _pin_expected="$(printf '%s' "$3" | tr 'A-F' 'a-f')"
+  [[ "$_pin_actual" == "$_pin_expected" ]] \
+    || die "$1 sha256 与用户预期不匹配（实际 $_pin_actual），已停止安装"
+  log "$1 sha256 已按用户预期强制校验通过"
+}
 
 INSTALL_DIR="/usr/local/xray-node"
 BBR_CONF="${BBR_CONF:-/etc/sysctl.d/99-xray-node-bbr.conf}"
@@ -297,7 +310,8 @@ apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary
 # xray-node 同理：首次安装 --install-cert 时 unit 尚未写入，未运行就跳过重启
 # （否则 restart 报 unit not found，acme 误判证书安装失败整单回滚）；在跑则重启失败才退出。
 build_reload_cmd() {
-  printf '%s' "if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-enabled --quiet xray-node-sub && id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chown root:root $CERT_DIR/key.pem && chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; if systemctl is-active --quiet xray-node; then systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; fi; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
+  # 先无条件收回 root:root 600，再按订阅实际启用状态重新授权，消除状态判断竞态窗口
+  printf '%s' "chown root:root $CERT_DIR/key.pem && chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-enabled --quiet xray-node-sub && id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; if systemctl is-active --quiet xray-node; then systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; fi; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
 }
 xnode_is_ours() { # $1=路径；脚本生成的 xnode 带标记（旧版以运维快捷命令注释识别，升级不误备份自有文件）
   [[ -f "$1" ]] && grep -qE '^# x-nd managed|^# x-nd 运维快捷命令' "$1"
@@ -2636,6 +2650,8 @@ MOCK_EOF
   _rcmd="$(UNIT_DIR="$_rtest/units" CERT_DIR="$_rtest/cert" build_reload_cmd)"
   grep -q 'is-enabled --quiet xray-node-sub' <<<"$_rcmd" \
     || die "self-test 失败：续期回调未以订阅服务启用状态授权私钥组读"
+  [[ "$_rcmd" == "chown root:root $_rtest/cert/key.pem && chmod 600 $_rtest/cert/key.pem ||"* ]] \
+    || die "self-test 失败：续期回调未先收回私钥 600 再按 enabled 授权"
   # 首次安装场景：xray-node unit 还不存在（未运行）且 restart 会报 unit not found，
   # 回调必须跳过重启不失败，否则 acme 误判证书安装失败整单回滚
   : >"$_rtest/restart-fail"
@@ -2668,6 +2684,20 @@ MOCK_EOF
     die "self-test 失败：xray-node 在跑重启失败时续期回调应退出非零"
   fi
   rm -rf "$_rtest"
+  # 可选强制 sha256：不设放行、正确（含大写）放行、不匹配/格式错 die
+  _ptest="$(mktemp -d)"; printf 'pinned' >"$_ptest/pkg"
+  _phash="$(sha256sum "$_ptest/pkg" | awk '{print $1}')"
+  ( verify_pinned_sha256 "测试包" "$_ptest/pkg" "" ) >/dev/null 2>&1 \
+    || die "self-test 失败：未设预期 sha256 时强制校验不应拦截"
+  ( verify_pinned_sha256 "测试包" "$_ptest/pkg" "$(printf '%s' "$_phash" | tr 'a-f' 'A-F')" ) >/dev/null 2>&1 \
+    || die "self-test 失败：预期 sha256 正确（大写）时强制校验误拦"
+  if ( verify_pinned_sha256 "测试包" "$_ptest/pkg" "$(printf '0%.0s' {1..64})" ) >/dev/null 2>&1; then
+    die "self-test 失败：预期 sha256 不匹配时强制校验未停装"
+  fi
+  if ( verify_pinned_sha256 "测试包" "$_ptest/pkg" "not-hex" ) >/dev/null 2>&1; then
+    die "self-test 失败：预期 sha256 格式错时强制校验未停装"
+  fi
+  rm -rf "$_ptest"
 
   # 故障注入：systemctl 状态捕获不被非零退出码污染（disabled rc=1 / inactive rc=3 真实行为）
   _stest="$(mktemp -d)"; mkdir -p "$_stest/bin" "$_stest/etc" "$_stest/units"
@@ -2983,6 +3013,7 @@ STUB_EOF
   grep -q 'check_config_dirs_not_symlink' "$_self_src" || die "self-test 失败：CONFIG_DIR/CERT_DIR 符号链接未 fail-closed"
   grep -q '已变为非 x-nd 所有的用户命令，拒绝覆盖' "$_self_src" || die "self-test 失败：已有 xnode 备份时仍可能覆盖用户新命令"
   grep -q '无独立签名认证' "$_self_src" || die "self-test 失败：供应链校验边界未明示"
+  grep -q '重装跳过端口''占用检测' "$_self_src" || die "self-test 失败：重装汇总未明示跳过端口占用检测"
   grep -q 'is-active --quiet xray-node; then systemctl restart xray-node' "$_self_src" || die "self-test 失败：续期回调未运行 xray-node 仍无条件 restart"
   grep -q 'hop_chain_evidence' "$_self_src" && grep -q '无 XND_HOP/XRAY_NODE_HOP 旧链记录，跳过端口跳跃清理' "$_self_src" || die "self-test 失败：hop off 无 iptables 仍 die"
   grep -q 'check_sub_files_not_symlink' "$_self_src" || die "self-test 失败：订阅文件符号链接未 fail-closed"
@@ -3819,6 +3850,7 @@ install_acme() {
       || { rm -rf "$_acme_tmp"; die "acme.sh $ACME_VERSION 下载失败：$_acme_url"; }
     [[ -s "$_acme_tmp/acme.tar.gz" ]] || { rm -rf "$_acme_tmp"; die "acme.sh 下载包为空"; }
     log "acme.sh 下载包 sha256（仅记录，非独立来源认证）: $(sha256sum "$_acme_tmp/acme.tar.gz" | awk '{print $1}')"
+    verify_pinned_sha256 "acme.sh 下载包" "$_acme_tmp/acme.tar.gz" "${ACME_SHA256:-}"
     tar -tzf "$_acme_tmp/acme.tar.gz" | grep -q "acme.sh-$ACME_VERSION/acme.sh" \
       || { rm -rf "$_acme_tmp"; die "acme.sh 下载包结构异常（缺 acme.sh-$ACME_VERSION/acme.sh）"; }
     tar -xzf "$_acme_tmp/acme.tar.gz" -C "$_acme_tmp" \
@@ -3995,6 +4027,7 @@ _expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zi
 _actual="$(sha256sum "$TMPDIR_WORK/xray.zip" | awk '{print $1}')"
 [[ "$_expected" == "$_actual" ]] || die "Xray 安装包校验和不匹配，已停止"
 log "安装包校验和验证通过（同源 .dgst 校验防下载损坏，非独立签名认证）"
+verify_pinned_sha256 "Xray 安装包" "$TMPDIR_WORK/xray.zip" "${XRAY_SHA256:-}"
 mkdir -p "$TMPDIR_WORK/xray-pkg"
 unzip -o -q "$TMPDIR_WORK/xray.zip" -d "$TMPDIR_WORK/xray-pkg"
 [[ -x "$TMPDIR_WORK/xray-pkg/xray" ]] || die "Xray 安装包结构异常"
@@ -4302,6 +4335,9 @@ if [[ "$SUB_MODE" == on ]]; then
 fi
 log "自检：$SELF_CHECK"
 [[ "$_verify_fails" == 0 ]] || die "装完验证有 $_verify_fails 项失败（$SELF_CHECK），已停止并回滚，不假报安装成功"
+_reinstall_note=""
+[[ "$EXISTING" == 1 ]] && _reinstall_note="重装提示:   本次为重装跳过端口占用检测（端口默认为旧服务占用）；如端口被其他程序占用请自行确认，装完验证失败会自动回滚
+"
 write_file_atomic "$SUMMARY" 600 <<EOF
 Xray 节点汇总（$(date '+%F %T')，脚本 v$SCRIPT_VERSION，无面板）
 Xray 版本:  $XRAY_VERSION
@@ -4313,7 +4349,7 @@ ${XHTTP_SUMMARY}${HY2_SUMMARY}${HOP_SUMMARY:+$HOP_SUMMARY
 }配置文件:   $CONFIG_DIR/config.json
 Clash 配置: $CLASH_FILE
 ${SUB_SUMMARY}自检:       $SELF_CHECK
-供应链:     Xray 同源 .dgst sha256 校验、acme.sh 固定版本 $ACME_VERSION；均为防损坏/防漂移，无独立签名认证
+${_reinstall_note}供应链:     Xray 同源 .dgst sha256 校验、acme.sh 固定版本 $ACME_VERSION；均为防损坏/防漂移，无独立签名认证
 服务:       systemctl status xray-node
 
 v2rayN 订阅:
