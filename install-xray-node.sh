@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.30"
+SCRIPT_VERSION="0.9.31"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -3793,7 +3793,7 @@ if [[ "$IP_MODE" == 0 && -n "${CF_API_TOKEN:-}" ]]; then
   # 完成前复查：记录确实指向预期 IP 且灰云
   if _verify_resp="$(_dns_query)"; then
     _verify_ip="$(jq -r '.result[0].content // empty' <<<"$_verify_resp")"
-    _verify_proxied="$(jq -r '.result[0].proxied // empty' <<<"$_verify_resp")"
+    _verify_proxied="$(jq -r 'if .result[0].proxied == null then empty else (.result[0].proxied | tostring) end' <<<"$_verify_resp")"
     [[ "$_verify_ip" == "$PUBLIC_IP" && "$_verify_proxied" == false ]] \
       || die "DNS 复查不符：$NODE_HOST 当前指向 ${_verify_ip:-无} proxied=${_verify_proxied:-未知}，预期 $PUBLIC_IP 灰云，已停止安装"
     log "DNS 复查通过：$NODE_HOST -> $PUBLIC_IP（灰云）"
