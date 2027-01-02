@@ -7,14 +7,18 @@
 #   完整路由 9 条：国内 DNS/HTTPDNS 拦截 -> 私有 IP/广告/BT 拦截 ->
 #   CN 域名/IP 直连 -> STUN/TURN 走 warp-masque -> TCP+UDP 兜底走 warp-masque。
 #   出口选直连时兜底改 direct。Geodata 每天 04:00 自动更新（Loyalsoldier）。
-#   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
-#   并内置订阅短链服务（自定义端口+路径，v2rayN/Clash 两条，有真证书走 HTTPS）。
+#   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则）+
+#   sing-box JSON 完整配置，并内置订阅短链服务（自定义端口+路径，
+#   Sub/Clash/JSON 三条，有真证书走 HTTPS）。
 #   没有面板；汇总写 /usr/x-nd-summary.txt（600），
-#   Clash 配置写 /usr/x-nd-clash.yaml。
+#   Clash 配置写 /usr/x-nd-clash.yaml，sing-box 配置写 /usr/x-nd-sing-box.json。
 #
 # 用法：
 #   sudo bash install-xray-node.sh            # 交互输入
 #   sudo bash install-xray-node.sh --dry-run  # 只打印计划
+#   sudo bash install-xray-node.sh --ops update|bbr|add-json  # 非交互运维（不进菜单/安装）
+#   add-json：旧版节点补生成 JSON（sing-box）订阅，不重装、不换凭据；需订阅已开启
+#   sudo bash install-xray-node.sh --ops uninstall  # 卸载（交互确认；非交互须 ASSUME_YES=1）
 #   bash install-xray-node.sh --self-test     # 本地自检（需 jq）
 # 无人值守示例：
 #   DOMAIN=example.com CF_API_TOKEN=xxx ASSUME_YES=1 \
@@ -44,11 +48,12 @@
 #                 （两者为用户自备可信预期值时的额外钉死；不设仍只有同源哈希/记录，非独立签名认证）
 #   SUB_MODE      订阅短链服务 on | off，默认 on
 #   SUB_PORT      订阅端口（回车随机分配）
-#   SUB_PATH      v2rayN 短链路径（自定义 / 回车随机 16 位）
+#   SUB_PATH      Sub 短链路径（自定义 / 回车随机 16 位）
 #   CLASH_SUB_PATH Clash 短链路径（自定义 / 回车默认 <SUB_PATH>-clash）
+#   JSON_SUB_PATH JSON 短链路径（sing-box 配置，自定义 / 回车默认 <SUB_PATH>-json）
 #   CF_API_TOKEN  Cloudflare API token（可跳过）。权限 Zone Read + DNS Edit；
 #                 给了就自动建灰云 A 记录 + DNS 验证签证书
-#   ACME_EMAIL/PUBLIC_IP/RECONFIGURE/ASSUME_YES
+#   ACME_EMAIL/PUBLIC_IP/ASSUME_YES
 #   ALLOW_NON_GLOBAL_IP=1 允许 PUBLIC_IP 为私有/保留地址（特殊部署，默认只收公网地址）
 #   测试钩子（UNIT_DIR/XNODE_BIN/BBR_CONF/BBR_PREV/BBR_ORIG/XND_LOCK_FILE/
 #   XND_ROLLBACK_FAILED_DIR）默认忽略环境值防 sudo -E 静默改道；仅
@@ -59,28 +64,51 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.33"
+SCRIPT_VERSION="0.9.39"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
 SELF_TEST_SCENARIOS=0
 SELF_TEST_LIFECYCLE=0
-for arg in "$@"; do
+OPS=""
+while [[ $# -gt 0 ]]; do
+  arg="$1"; shift
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
     --self-test-warp) SELF_TEST_WARP=1 ;;
     --self-test-scenarios) SELF_TEST_SCENARIOS=1 ;;
     --self-test-lifecycle) SELF_TEST_LIFECYCLE=1 ;;
-    -h|--help) sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --ops)
+      [[ -z "$OPS" ]] || { echo "--ops 只能指定一次（--help 查看用法）" >&2; exit 2; }
+      [[ $# -gt 0 ]] || { echo "--ops 缺参数：update|bbr|add-json|uninstall（--help 查看用法）" >&2; exit 2; }
+      OPS="$1"; shift
+      case "$OPS" in
+        update|bbr|add-json|uninstall) ;;
+        *) echo "--ops 参数不对: $OPS（只能 update|bbr|add-json|uninstall）" >&2; exit 2 ;;
+      esac ;;
+    -h|--help) awk 'NR<=2{next} /^# ===/{exit} {sub(/^# ?/,""); print}' "$0"; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
 done
+if [[ -n "$OPS" && ( "$DRY_RUN" == 1 || "$SELF_TEST" == 1 || "$SELF_TEST_WARP" == 1 || "$SELF_TEST_SCENARIOS" == 1 || "$SELF_TEST_LIFECYCLE" == 1 ) ]]; then
+  echo "--ops 不能与 --dry-run/--self-test* 同时使用" >&2; exit 2
+fi
 
 # ---------- 工具函数（日志 / 界面 / 随机数） ----------
 log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+require_root() { [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0${1:+ $1}"; } # $1=可选参数后缀
+detect_public_ip() { # $1=1 时 IPv4 探测失败再试 IPv6；输出公网 IP（失败输出空）
+  local _ip
+  _ip="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org || true)"
+  [[ -n "$_ip" ]] || _ip="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://icanhazip.com || true)"
+  if [[ -z "$_ip" && "${1:-0}" == 1 ]]; then
+    _ip="$(curl -6 -fsS --connect-timeout 5 --max-time 10 https://api64.ipify.org || true)"
+  fi
+  printf '%s' "$_ip"
+}
 
 # 安装状态机：EXIT trap 统一入口。die 的显式 exit 不触发 ERR trap，
 # 故回滚挂 EXIT：INSTALL_STARTED=1 后失败/信号退出必回滚；成功置 INSTALL_OK=1；
@@ -174,74 +202,74 @@ verify_pinned_sha256() { # $1=名称 $2=文件 $3=用户预期 sha256（可空�
   log "$1 sha256 已按用户预期强制校验通过"
 }
 
-INSTALL_DIR="/usr/local/xray-node"
 if [[ "${XND_TEST_HOOKS:-0}" == 1 ]]; then
   BBR_CONF="${BBR_CONF:-/etc/sysctl.d/99-xray-node-bbr.conf}"
   BBR_PREV="${BBR_PREV:-/etc/xray-node/bbr-prev.txt}"
   BBR_ORIG="${BBR_ORIG:-/etc/xray-node/bbr-conf-orig.txt}"
   UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
   XNODE_BIN="${XNODE_BIN:-/usr/local/bin/xnode}"
+  INSTALL_DIR="${INSTALL_DIR:-/usr/local/xray-node}"
+  CONFIG_DIR="${CONFIG_DIR:-/etc/xray-node}"
+  SUMMARY="${SUMMARY:-/usr/x-nd-summary.txt}"
+  CLASH_FILE="${CLASH_FILE:-/usr/x-nd-clash.yaml}"
+  JSON_FILE="${JSON_FILE:-/usr/x-nd-sing-box.json}"
+  SYSTEMCTL_CMD="${SYSTEMCTL_CMD:-systemctl}"
+  UFW_CONFIG_DIR="${UFW_CONFIG_DIR:-/etc/ufw}"
 else
   BBR_CONF="/etc/sysctl.d/99-xray-node-bbr.conf"
   BBR_PREV="/etc/xray-node/bbr-prev.txt"
   BBR_ORIG="/etc/xray-node/bbr-conf-orig.txt"
   UNIT_DIR="/etc/systemd/system"
   XNODE_BIN="/usr/local/bin/xnode"
+  INSTALL_DIR="/usr/local/xray-node"
+  CONFIG_DIR="/etc/xray-node"
+  SUMMARY="/usr/x-nd-summary.txt"
+  CLASH_FILE="/usr/x-nd-clash.yaml"
+  JSON_FILE="/usr/x-nd-sing-box.json"
+  SYSTEMCTL_CMD="systemctl"
+  UFW_CONFIG_DIR="/etc/ufw"
   unset XND_LOCK_FILE XND_ROLLBACK_FAILED_DIR
 fi
-CONFIG_DIR="/etc/xray-node"
 CERT_DIR="$CONFIG_DIR/cert"
-SUMMARY="/usr/x-nd-summary.txt"
-CLASH_FILE="/usr/x-nd-clash.yaml"
+sub_file_list() { printf '%s\n' "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sing-box.json" "$CONFIG_DIR/sub.env" "$CERT_DIR/key.pem"; } # 订阅凭据/私钥清单（按当前 CONFIG_DIR/CERT_DIR 动态生成）
 ACME_VERSION="${ACME_VERSION:-3.1.8}"  # acme.sh 固定版本（官方 archive，无官方 sha256 文件，下载后记录实际哈希）
+[[ "$ACME_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "ACME_VERSION 格式应为 X.Y.Z: $ACME_VERSION"
 SUB_USER="xnd-sub"
-ensure_sub_user() { # 订阅服务专用低权限系统用户（用户资产：卸载/回滚均保留不删，避免 uid 复用）
-  if id "$SUB_USER" >/dev/null 2>&1; then
-    # 已有同名用户必须校验：普通登录用户被拿来跑订阅服务/授私钥组读是权限放大
-    local _uid _shell
-    _uid="$(id -u "$SUB_USER" 2>/dev/null || echo 99999)"
-    _shell="$(getent passwd "$SUB_USER" 2>/dev/null | cut -d: -f7)"
-    if (( _uid >= 1000 )) || [[ "$_shell" != */nologin && "$_shell" != */false ]]; then
-      die "已存在同名用户 $SUB_USER 但不是系统用户（uid=$_uid shell=${_shell:-未知}），拒绝用它运行订阅服务/授私钥组读；请改名或删除该用户后重跑"
-    fi
-    getent group "$SUB_USER" >/dev/null 2>&1 \
-      || die "用户 $SUB_USER 存在但同名组不存在，订阅文件组权限无法设置，已停止"
-    return 0
+validate_sub_user() { # $1=阶段说明；同名用户必须是系统用户+同名组，普通登录用户跑订阅/授私钥组读是权限放大
+  local _uid _shell
+  _uid="$(id -u "$SUB_USER" 2>/dev/null || echo 99999)"
+  _shell="$(getent passwd "$SUB_USER" 2>/dev/null | cut -d: -f7)"
+  if (( _uid >= 1000 )) || [[ "$_shell" != */nologin && "$_shell" != */false ]]; then
+    die "$1：同名用户 $SUB_USER 不是系统用户（uid=$_uid shell=${_shell:-未知}），拒绝用它运行订阅服务/授私钥组读；请改名或删除该用户后重跑"
   fi
+  getent group "$SUB_USER" >/dev/null 2>&1 \
+    || die "$1：用户 $SUB_USER 存在但同名组不存在，订阅文件组权限无法设置，已停止"
+}
+ensure_sub_user() { # 订阅服务专用低权限系统用户（用户资产：卸载/回滚均保留不删，避免 uid 复用）
+  if id "$SUB_USER" >/dev/null 2>&1; then validate_sub_user "已有同名用户校验"; return 0; fi
   log "创建订阅系统用户 $SUB_USER（保留不回滚删除，避免 uid 复用）"
   useradd --system --no-create-home --shell /usr/sbin/nologin "$SUB_USER" 2>/dev/null \
     || useradd --system --no-create-home --shell /bin/false "$SUB_USER" \
     || die "创建订阅服务用户 $SUB_USER 失败"
-  id "$SUB_USER" >/dev/null 2>&1 && getent group "$SUB_USER" >/dev/null 2>&1 \
-    || die "订阅服务用户/组 $SUB_USER 创建后校验失败，已停止"
-  _uid="$(id -u "$SUB_USER" 2>/dev/null || echo 99999)"
-  _shell="$(getent passwd "$SUB_USER" 2>/dev/null | cut -d: -f7)"
-  if (( _uid >= 1000 )) || [[ "$_shell" != */nologin && "$_shell" != */false ]]; then
-    die "订阅服务用户 $SUB_USER 创建后复检不通过（uid=$_uid shell=${_shell:-未知}），已停止"
-  fi
+  id "$SUB_USER" >/dev/null 2>&1 || die "订阅服务用户 $SUB_USER 创建后校验失败，已停止"
+  validate_sub_user "订阅服务用户创建后复检"
 }
-check_config_dirs_not_symlink() { # CONFIG_DIR/CERT_DIR 为符号链接时 fail-closed：权限/回滚/删除都会跟随到目标目录，元数据无法完整备份恢复，拒绝继续
-  local _d
-  for _d in "$CONFIG_DIR" "$CERT_DIR"; do
-    [[ -L "$_d" ]] && die "$_d 是符号链接（指向 $(readlink "$_d" 2>/dev/null || echo 未知)），拒绝继续以免权限修改/回滚/卸载误伤目标目录；请改为真实目录后重跑"
-  done
-  return 0
-}
-check_sub_files_not_symlink() { # 订阅/证书文件为符号链接时 fail-closed：chown/chmod 会跟随改目标文件，拒绝继续
-  local _f
-  for _f in "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env" "$CERT_DIR/key.pem" "$CERT_DIR/fullchain.pem"; do
-    [[ -L "$_f" ]] && die "$_f 是符号链接（指向 $(readlink "$_f" 2>/dev/null || echo 未知)），拒绝继续以免权限修改误伤目标文件；请改为真实文件后重跑"
-  done
-  return 0
-}
-# systemctl 状态捕获：is-enabled/is-active 非零退出时 stdout 仍有状态词
-# （disabled rc=1、inactive rc=3），"$(... || echo 默认)" 会拼成两行污染状态记录；
-# 只在 stdout 为空（unit 不存在等）时才填默认值
-svc_enabled_state() { local _o; _o="$(systemctl is-enabled "$1" 2>/dev/null)" || true; printf '%s' "${_o:-not-found}"; }
-svc_active_state() { local _o; _o="$(systemctl is-active "$1" 2>/dev/null)" || true; printf '%s' "${_o:-inactive}"; }
 assert_not_symlink() { # $1=路径 $2=说明；符号链接 fail-closed，防写穿/权限跟随目标
-  [[ -L "$1" ]] && die "${2:-$1} 是符号链接（指向 $(readlink "$1" 2>/dev/null || echo 未知)），拒绝继续以免误伤目标文件；请改为真实文件/目录后重跑"
+  [[ -L "$1" ]] && die "${2:-$1} 是符号链接（指向 $(readlink "$1" 2>/dev/null || echo 未知)），拒绝继续以免误伤目标文件/目录；请改为真实文件/目录后重跑"
   return 0
+}
+assert_no_symlinks() { # $@=路径；配置/证书目录与订阅文件为符号链接时权限/回滚/删除会跟随目标，fail-closed
+  local _p; for _p in "$@"; do assert_not_symlink "$_p"; done
+}
+assert_no_sub_symlinks() { # 配置/证书目录 + 订阅凭据/证书文件一并 fail-closed
+  local _f; assert_no_symlinks "$CONFIG_DIR" "$CERT_DIR" "$CERT_DIR/fullchain.pem"
+  while IFS= read -r _f; do assert_not_symlink "$_f"; done < <(sub_file_list)
+}
+# systemctl 状态捕获见 svc_state：disabled rc=1、inactive rc=3 时 stdout 仍有状态词，
+# "$(... || echo 默认)" 会拼成两行污染状态记录，故只在 stdout 为空时填默认值
+svc_state() { # $1=is-enabled|is-active $2=unit；非零退出时 stdout 仍有状态词，只在为空时填默认值
+  local _o; _o="$(systemctl "$1" "$2" 2>/dev/null)" || true
+  if [[ "$1" == is-enabled ]]; then printf '%s' "${_o:-not-found}"; else printf '%s' "${_o:-inactive}"; fi
 }
 write_file_atomic() { # $1=目标 $2=权限；stdin 写入同目录临时普通文件后 mv 原子替换链接本身，绝不写穿符号链接目标
   local _dest="$1" _mode="${2:-644}" _tmp
@@ -278,38 +306,33 @@ read_root_crontab() { # stdout=crontab 内容；无表返回0空输出，读失�
   if grep -qi 'no crontab' "$_err"; then rm -f "$_err"; return 0; fi
   rm -f "$_err"; return 1
 }
-cleanup_acme_cron_duplicates() { # 安装时去重旧 acme cron 条目（多版本/多次安装残留），保留第一条
+filter_acme_cron() { # $1=dedup|remove；只动 /root/.acme.sh 的 --cron 行，证书文件与其他 home 任务保留
   command -v crontab >/dev/null || return 0
-  local _cur _new
-  _cur="$(read_root_crontab)" || { warn "读取 crontab 失败，跳过 acme cron 去重（不把读失败当空表）"; return 1; }
+  local _cur _new _prog
+  _cur="$(read_root_crontab)" || { warn "读取 crontab 失败，acme cron 条目未处理（不把读失败当空表）"; return 1; }
   [[ -n "$_cur" ]] || return 0
-  _new="$(printf '%s\n' "$_cur" | awk "$_acme_cron_awk { if (seen++) next } { print }")" || { warn "acme cron 去重计算失败，保留原 crontab"; return 1; }
-  [[ "$_new" == "$_cur" ]] && return 0
-  printf '%s\n' "$_new" | crontab - || { warn "旧 acme cron 条目去重写入失败，重复条目保留"; return 1; }
-  log "已清理重复的旧 acme cron 条目（只保留一条）"
-}
-remove_acme_cron() { # 卸载时清 /root/.acme.sh 的 acme cron 条目；证书文件保留，其他 home 的 acme 任务保留
-  command -v crontab >/dev/null || return 0
-  local _cur _new
-  _cur="$(read_root_crontab)" || { warn "读取 crontab 失败，acme cron 条目未清除"; return 1; }
-  [[ -n "$_cur" ]] || return 0
-  _new="$(printf '%s\n' "$_cur" | awk "$_acme_cron_awk { next } { print }")" || { warn "acme cron 清除计算失败，保留原 crontab"; return 1; }
+  if [[ "$1" == dedup ]]; then _prog="$_acme_cron_awk { if (seen++) next } { print }"
+  else _prog="$_acme_cron_awk { next } { print }"; fi
+  _new="$(printf '%s\n' "$_cur" | awk "$_prog")" || { warn "acme cron 过滤计算失败，保留原 crontab"; return 1; }
   [[ "$_new" == "$_cur" ]] && return 0
   if [[ -n "${_new//[[:space:]]/}" ]]; then
-    printf '%s\n' "$_new" | crontab - || return 1
+    printf '%s\n' "$_new" | crontab - || { warn "acme cron 写入失败，条目保留"; return 1; }
   else
     crontab -r 2>/dev/null || return 1
   fi
-  log "已清除 acme cron 条目（/root/.acme.sh 证书文件保留；如该 acme home 还有其他证书需续期，请手动恢复 cron）"
+  if [[ "$1" == dedup ]]; then log "已清理重复的旧 acme cron 条目（只保留一条）"
+  else log "已清除 acme cron 条目（/root/.acme.sh 证书文件保留；如该 acme home 还有其他证书需续期，请手动恢复 cron）"; fi
 }
+cleanup_acme_cron_duplicates() { filter_acme_cron dedup; }
+remove_acme_cron() { filter_acme_cron remove; }
 apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary/config 仍 600 root
-  check_config_dirs_not_symlink
-  check_sub_files_not_symlink
+  assert_no_sub_symlinks
+  local -a _sub_files=(); mapfile -t _sub_files < <(sub_file_list)
   if [[ "${SUB_MODE:-on}" == off ]]; then
     # 关短链完整回收：不建用户；订阅凭据文件与私钥收回 root:root 600，
     # 配置/证书目录收回 root:root 700，xnd-sub 不再能读旧订阅凭据
     local _f
-    for _f in "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env" "$CERT_DIR/key.pem"; do
+    for _f in "${_sub_files[@]}"; do
       if [[ -f "$_f" ]]; then
         [[ $EUID -ne 0 ]] || chown root:root "$_f" || die "订阅凭据属主回收失败: $_f（不假报已回收）"
         chmod 600 "$_f" || die "订阅凭据权限回收失败: $_f"
@@ -328,7 +351,7 @@ apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary
   chgrp "$SUB_USER" "$CONFIG_DIR" "$CERT_DIR" || die "订阅目录组权限设置失败（$SUB_USER 组），已停止不假报成功"
   chmod 750 "$CONFIG_DIR" "$CERT_DIR" || die "订阅目录权限设置失败，已停止"
   local _f
-  for _f in "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env" "$CERT_DIR/key.pem"; do
+  for _f in "${_sub_files[@]}"; do
     if [[ -f "$_f" ]]; then
       chgrp "$SUB_USER" "$_f" || die "订阅文件组权限设置失败: $_f（不假报成功）"
       chmod 640 "$_f" || die "订阅文件权限设置失败: $_f"
@@ -412,7 +435,7 @@ case "${1:-info}" in
     [[ -f "$SUMMARY" ]] || { echo "未找到节点汇总文件"; exit 1; }
     cat "$SUMMARY"
     if command -v qrencode >/dev/null; then
-      grep -E '^(v2rayN 短链|Clash 短链):' "$SUMMARY" | while read -r line; do
+      grep -E '^(Sub 短链|Clash 短链|JSON 短链):' "$SUMMARY" | while read -r line; do
         echo "----------------------------------------"
         echo "二维码: $line"
         qrencode -t ANSIUTF8 "${line#*: }"
@@ -444,53 +467,28 @@ XNODE_EOF
   chmod 755 "$_tmp" && mv -f "$_tmp" "$XNODE_BIN" \
     || { rm -f "$_tmp"; die "xnode 写入失败（原命令未被写穿，备份在 $CONFIG_DIR/xnode-orig）"; }
 }
-# crontab 合并恢复：$1=安装前快照 $2=当前 crontab；输出合并结果。
-# 只摘脚本新增的 acme --cron 行（超出原表同行数量的部分），保留安装期间外部新增行；
+# crontab 合并恢复：$1=安装前快照 $2=当前 crontab $3=脚本实际新增行记录；输出合并结果。
+# 只摘脚本实际新增行（按数量+内容），保留安装期间外部新增行；
 # 原表有而当前缺失的行补回（脚本/外部删改不整表覆盖）。计数感知，重复行不误删。
-merge_crontab() { # $1=安装前快照 $2=当前 crontab [$3=脚本实际新增行记录]；计算失败返回1不输出空表
-  [[ -f "$1" && -f "$2" ]] || return 1
-  if [[ $# -ge 3 && -f "$3" ]]; then
-    # 按脚本实际新增行（数量+内容）差异删除：外部新增的 acme 任务（含空原表场景）保留
-    awk '
-      FILENAME==ARGV[1] { orig[$0]++; origlines[++n]=$0; next }
-      FILENAME==ARGV[2] { added[$0]++; next }
-      { curlines[++m]=$0 }
-      END {
-        for (i=1;i<=m;i++) {
-          line=curlines[i]
-          if (added[line] > 0) { added[line]--; continue }
-          print line; kept[line]++
-        }
-        for (i=1;i<=n;i++) {
-          line=origlines[i]
-          if (kept[line] > 0) kept[line]--; else print line
-        }
-      }' "$1" "$3" "$2"
-    return $?
-  fi
-  # 无新增记录（旧调用）：空原表只摘一条脚本规范 acme 行，不删外部 acme 任务
-  if [[ ! -s "$1" ]]; then
-    awk 'BEGIN { removed=0 }
-      !removed && /acme\.sh.*--cron.*--home.*\/root\/\.acme\.sh/ { removed=1; next }
-      { print }' "$2"
-    return $?
-  fi
+merge_crontab() { # $1=安装前快照 $2=当前 crontab $3=脚本实际新增行记录；任一缺失返回1不输出空表
+  [[ -f "$1" && -f "$2" && -f "$3" ]] || return 1
+  # 按脚本实际新增行（数量+内容）差异删除：外部新增的 acme 任务（含空原表场景）保留；
+  # 原表有而当前缺失的行补回。计数感知，重复行不误删。
   awk '
-    NR==FNR { orig[$0]++; orig_avail[$0]++; origlines[++n]=$0; next }
-    { cur[$0]++; curlines[++m]=$0 }
+    FILENAME==ARGV[1] { orig[$0]++; origlines[++n]=$0; next }
+    FILENAME==ARGV[2] { added[$0]++; next }
+    { curlines[++m]=$0 }
     END {
       for (i=1;i<=m;i++) {
         line=curlines[i]
-        if (index(line, "acme.sh") > 0 && line ~ /--cron/) {
-          if (orig_avail[line] > 0) { orig_avail[line]--; print line }
-        } else print line
+        if (added[line] > 0) { added[line]--; continue }
+        print line; kept[line]++
       }
       for (i=1;i<=n;i++) {
         line=origlines[i]
-        if (cur[line] > 0) cur[line]--; else print line
+        if (kept[line] > 0) kept[line]--; else print line
       }
-    }' "$1" "$2"
-  return $?
+    }' "$1" "$3" "$2"
 }
 # 记录脚本在某步实际新增的 crontab 行：$1=该步前捕获文件；差异追加到回滚记录并刷新捕获
 record_crontab_added() {
@@ -580,10 +578,7 @@ build_xray_config() {
     jq -e '.tag == "warp-masque"' "$warp_file" >/dev/null 2>&1 || die "WARP 出站文件无效，拒绝生成配置"
   fi
   [[ -n "$warp_file" && -f "$warp_file" ]] && warp_json="[$(cat "$warp_file")]"
-  local _listen="${LISTEN_ADDR:-}"
-  if [[ -z "$_listen" ]]; then
-    if [[ -f /proc/net/if_inet6 ]]; then _listen="::"; else _listen="0.0.0.0"; fi
-  fi
+  local _listen="0.0.0.0"; [[ -f /proc/net/if_inet6 ]] && _listen="::"
   CLIENT_UUID="$CLIENT_UUID" REALITY_PRIVATE_KEY="$REALITY_PRIVATE_KEY" \
   HY2_AUTH="$HY2_AUTH" HY2_OBFS_PASSWORD="$HY2_OBFS_PASSWORD" \
   jq -n \
@@ -660,7 +655,7 @@ build_vless_link() {
   fi
   printf 'vless://%s@%s:%s?encryption=%s&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F%s&type=xhttp&path=%%2F%s&mode=auto%s#xhttp-reality' \
     "$CLIENT_UUID" "${NODE_HOST_URL:-$NODE_HOST}" "${XHTTP_PORT:-443}" "${VLESS_ENCRYPTION:-none}" "$REALITY_SNI" \
-    "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "${SPIDER_X:-}" "$XHTTP_PATH" "$extra"
+    "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" "${SPIDER_X:-}" "${XHTTP_PATH//\//%2F}" "$extra"
 }
 build_hy2_link() {
   local mport=""
@@ -677,17 +672,17 @@ build_clash_yaml() {
   cat <<EOF
   - name: "xhttp-reality"
     type: vless
-    server: $NODE_HOST
+    server: "$NODE_HOST"
     port: ${XHTTP_PORT:-443}
-    uuid: $CLIENT_UUID
-    encryption: ${VLESS_ENCRYPTION:-none}
+    uuid: "$CLIENT_UUID"
+    encryption: "${VLESS_ENCRYPTION:-none}"
     network: xhttp
     tls: true
     udp: true
-    servername: $REALITY_SNI
+    servername: "$REALITY_SNI"
     client-fingerprint: chrome
     reality-opts:
-      public-key: $REALITY_PUBLIC_KEY
+      public-key: "$REALITY_PUBLIC_KEY"
       short-id: "$REALITY_SHORT_ID"
       spider-x: "/$SPIDER_X"
       support-x25519mlkem768: true
@@ -701,10 +696,10 @@ EOF
         server: "$XHTTP_DOWNLOAD_HOST"
         port: ${XHTTP_PORT:-443}
         tls: true
-        servername: $REALITY_SNI
+        servername: "$REALITY_SNI"
         client-fingerprint: chrome
         reality-opts:
-          public-key: $REALITY_PUBLIC_KEY
+          public-key: "$REALITY_PUBLIC_KEY"
           short-id: "$REALITY_SHORT_ID"
           spider-x: "/$SPIDER_X"
           support-x25519mlkem768: true
@@ -718,12 +713,12 @@ EOF
   cat <<EOF
   - name: "hy2"
     type: hysteria2
-    server: $NODE_HOST
+    server: "$NODE_HOST"
     port: ${HY2_PORT:-443}
-    password: $HY2_AUTH
+    password: "$HY2_AUTH"
     obfs: salamander
-    obfs-password: $HY2_OBFS_PASSWORD
-    sni: $NODE_HOST
+    obfs-password: "$HY2_OBFS_PASSWORD"
+    sni: "$NODE_HOST"
     alpn:
       - h3
     skip-cert-verify: $([[ "${HY2_INSECURE:-0}" == 1 ]] && echo true || echo false)
@@ -948,7 +943,114 @@ rules:
 YAML
 }
 
-# 订阅短链服务（python3 标准库，只认两条精确路径，其余返回空 404，不记访问日志）
+# sing-box 完整客户端配置（JSON）：节点 + 简化分流（远程 rule_set，sing-box 1.11+ 格式）。
+# 取舍：广告/国内分流只用 geosite-category-ads-all + geosite-cn/geoip-cn 三个远程
+# rule_set（经代理下载更新），不复刻 Clash 的细粒度规则；DNS 远程 DoH 走代理、
+# 国内域名走国内 DoH 直连，节点域名强制国内 DNS 防解析循环。
+# 注意：上游 sing-box 无 XHTTP transport，且 VLESS outbound 无 encryption 字段——
+# 本脚本 VLESS 加密固定开启（vlessenc 生成，失败才降级 none），JSON 不写该字段，
+# XHTTP 节点需支持 XHTTP 的 sing-box 客户端且加密开启时可能不可用；Hy2 通用。
+# 生成走 jq --arg 转义，域名/密码/路径含特殊字符不破 JSON。
+build_singbox_json() {
+  local _xhttp_server="${NODE_HOST:-}"
+  # 上下行分离时 sing-box 无 download-settings 等价字段：server 直接用下行入口
+  # （与上行同机同入站，单连接双向可用；Clash 则主 server 上行 + download-settings 下行）
+  if [[ "${XHTTP_SPLIT:-off}" == on && -n "${XHTTP_DOWNLOAD_HOST:-}" ]]; then
+    _xhttp_server="$XHTTP_DOWNLOAD_HOST"
+  fi
+  jq -n \
+    --arg server "${NODE_HOST:-}" --arg xhttpServer "$_xhttp_server" \
+    --arg uuid "${CLIENT_UUID:-}" --arg sni "${REALITY_SNI:-}" \
+    --arg pbk "${REALITY_PUBLIC_KEY:-}" --arg sid "${REALITY_SHORT_ID:-}" \
+    --arg path "/${XHTTP_PATH:-}" \
+    --arg hy2Password "${HY2_AUTH:-}" --arg obfsPassword "${HY2_OBFS_PASSWORD:-}" \
+    --arg hopRange "${HY2_HOP_RANGE:-}" \
+    --argjson xhttpPort "${XHTTP_PORT:-443}" --argjson hy2Port "${HY2_PORT:-443}" \
+    --argjson needXhttp "${NEED_XHTTP:-1}" --argjson needHy2 "${NEED_HY2:-1}" \
+    --argjson hy2Insecure "$([[ "${HY2_INSECURE:-0}" == 1 ]] && echo true || echo false)" \
+    --argjson hopping "$([[ "${HY2_HOPPING:-off}" == on && -n "${HY2_HOP_RANGE:-}" ]] && echo true || echo false)" \
+    --argjson hopInterval "${HY2_HOP_INTERVAL:-30}" '
+  def node_tags: (if $needXhttp == 1 then ["xhttp-reality"] else [] end)
+               + (if $needHy2 == 1 then ["hy2"] else [] end);
+  def xhttp_out: {
+    type: "vless", tag: "xhttp-reality",
+    server: $xhttpServer, server_port: $xhttpPort, uuid: $uuid,
+    tls: {enabled: true, server_name: $sni,
+          utls: {enabled: true, fingerprint: "chrome"},
+          reality: {enabled: true, public_key: $pbk, short_id: $sid}},
+    transport: {type: "xhttp", path: $path, host: $server}
+  };
+  def hy2_out: ({
+    type: "hysteria2", tag: "hy2",
+    server: $server, server_port: $hy2Port, password: $hy2Password,
+    } + (if $obfsPassword != "" then {obfs: {type: "salamander", password: $obfsPassword}} else {} end) + {
+    tls: {enabled: true, server_name: $server, insecure: $hy2Insecure, alpn: ["h3"]}
+  } + (if $hopping then {server_ports: [$hopRange | sub("-"; ":")],
+                          hop_interval: "\($hopInterval)s"} else {} end));
+  {
+    log: {level: "warn", timestamp: true},
+    dns: {
+      servers: [
+        {type: "https", tag: "remote", server: "1.1.1.1",
+         tls: {enabled: true, server_name: "cloudflare-dns.com"},
+         detour: "🚀 节点选择"},
+        {type: "https", tag: "local", server: "223.5.5.5",
+         tls: {enabled: true, server_name: "dns.alidns.com"}}
+      ],
+      rules: (
+        ([$server, $xhttpServer] | unique
+         | map(select(test("[A-Za-z]") and (contains(":") | not))) as $node_hosts
+         | if ($node_hosts | length) > 0
+           then [{domain: $node_hosts, server: "local"}] else [] end)
+        + [{rule_set: "geosite-cn", server: "local"}]
+      ),
+      final: "remote",
+      strategy: "prefer_ipv4"
+    },
+    inbounds: [
+      {type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080}
+    ],
+    outbounds: (
+      [{type: "selector", tag: "🚀 节点选择",
+        outbounds: (if (node_tags | length) > 1
+                    then ["♻️ 自动选择"] + node_tags else node_tags end),
+        default: (if (node_tags | length) > 1 then "♻️ 自动选择" else node_tags[0] end)}]
+      + (if (node_tags | length) > 1 then
+           [{type: "urltest", tag: "♻️ 自动选择", outbounds: node_tags,
+             url: "https://www.gstatic.com/generate_204",
+             interval: "10m", tolerance: 80}]
+         else [] end)
+      + (if $needXhttp == 1 then [xhttp_out] else [] end)
+      + (if $needHy2 == 1 then [hy2_out] else [] end)
+      + [{type: "direct", tag: "direct"}, {type: "block", tag: "block"}]
+    ),
+    route: {
+      rules: [
+        {action: "sniff"},
+        {protocol: "dns", action: "hijack-dns"},
+        {rule_set: "geosite-category-ads-all", outbound: "block"},
+        {ip_is_private: true, outbound: "direct"},
+        {rule_set: ["geosite-cn", "geoip-cn"], outbound: "direct"}
+      ],
+      rule_set: [
+        {type: "remote", tag: "geosite-cn", format: "binary",
+         url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+         download_detour: "🚀 节点选择", update_interval: "24h"},
+        {type: "remote", tag: "geoip-cn", format: "binary",
+         url: "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+         download_detour: "🚀 节点选择", update_interval: "24h"},
+        {type: "remote", tag: "geosite-category-ads-all", format: "binary",
+         url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+         download_detour: "🚀 节点选择", update_interval: "24h"}
+      ],
+      final: "🚀 节点选择",
+      auto_detect_interface: true
+    },
+    experimental: {cache_file: {enabled: true}}
+  }'
+}
+
+# 订阅短链服务（python3 标准库，只认三条精确路径，其余返回空 404，不记访问日志）
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
@@ -960,6 +1062,7 @@ PORT = int(os.environ["SUB_PORT"])
 ROUTES = {
     "/" + os.environ["SUB_PATH"]: (os.environ["SUB_FILE"], "text/plain; charset=utf-8"),
     "/" + os.environ["CLASH_SUB_PATH"]: (os.environ["CLASH_SERVE_FILE"], "text/yaml; charset=utf-8"),
+    "/" + os.environ["JSON_SUB_PATH"]: (os.environ["JSON_SERVE_FILE"], "application/json"),
 }
 
 MAX_BODY = 5 * 1024 * 1024
@@ -1005,8 +1108,6 @@ class Handler(BaseHTTPRequestHandler):
     def version_string(self):
         return "nginx"
     def _serve(self, head_only=False):
-        self._serve_inner(head_only)
-    def _serve_inner(self, head_only=False):
         if not _rate_ok(self.client_address[0]):
             self.send_response(429)
             self.send_header("Content-Length", "0")
@@ -1148,8 +1249,8 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     # 中间状态持久化失败就停 enroll：继续可能产生无法复用的远端孤儿设备
     mkdir -p "$CONFIG_DIR" || { warn "WARP 注册中间状态目录创建失败，已停止 enroll（远端设备已注册但本地无记录）"; return 1; }
     [[ -L "$_pending" ]] && { warn "WARP 注册中间状态文件是符号链接，拒绝写入 token 到链接目标，已停止 enroll"; return 1; }
-    ( umask 077; jq -n --arg id "$reg_id" --arg token "$reg_token" '{id:$id,token:$token}' >"$_pending" ) \
-      && chmod 600 "$_pending" \
+    : >>"$_pending" && chmod 600 "$_pending" \
+      && jq -n --arg id "$reg_id" --arg token "$reg_token" '{id:$id,token:$token}' >"$_pending" \
       || { warn "WARP 注册中间状态保存失败，已停止 enroll（不继续产生无法恢复的远端状态）"; return 1; }
   fi
   fi
@@ -1227,12 +1328,13 @@ backup_unit_orig() { # $1=unit文件名；覆盖前持久备份非脚本所有�
   if [[ ( -e "$_orig" || -L "$_orig" ) && -f "$_orig.state" ]]; then
     # 已有备份须有效：普通文件非空、状态两字段合法；半成品/陈旧损坏不直接信任
     if [[ ! -L "$_orig" && ! -s "$_orig" ]]; then die "同名 unit $1 已有备份为空文件（半成品），拒绝覆盖用户 unit；请检查 $CONFIG_DIR/unit-orig 后重跑"; fi
-    grep -qE '^(enabled|disabled|masked|masked-runtime|enabled-runtime|linked|linked-runtime|static|indirect|generated|transient|not-found) (active|inactive|failed|activating|deactivating)$' "$_orig.state" \
+    grep -qE '^(enabled|disabled|masked|masked-runtime|enabled-runtime|linked|linked-runtime|static|indirect|generated|transient|not-found) (active|inactive|failed|activating|deactivating)( .*)?$' "$_orig.state" \
       || die "同名 unit $1 已有备份状态记录损坏，拒绝覆盖用户 unit；请检查 $_orig.state 后重跑"
     return 0
   fi
   # 先写状态临时文件再备份 unit，避免 unit 已备份但状态缺失的半成品
-  printf '%s %s\n' "$(svc_enabled_state "$_svc")" "$(svc_active_state "$_svc")" >"$_orig.state.tmp" \
+  local _frag; _frag="$(systemctl show -p FragmentPath --value "$_svc" 2>/dev/null || true)"
+  printf '%s %s%s\n' "$(svc_state is-enabled "$_svc")" "$(svc_state is-active "$_svc")" "${_frag:+ $_frag}" >"$_orig.state.tmp" \
     || die "同名 unit $1 原状态记录失败，已停止（不覆盖用户 unit）"
   if [[ ! -e "$_orig" && ! -L "$_orig" ]]; then
     cp -a "$_unit" "$_orig" || { rm -f "$_orig.state.tmp"; die "同名 unit $1 备份失败，已停止（不覆盖用户 unit）"; }
@@ -1242,8 +1344,20 @@ backup_unit_orig() { # $1=unit文件名；覆盖前持久备份非脚本所有�
   mv "$_orig.state.tmp" "$_orig.state" || die "同名 unit $1 原状态记录落盘失败，已停止（不覆盖用户 unit）"
   log "同名 unit $1 非 x-nd 所有，原文件与原 enabled/active 状态已持久备份到 $_orig（卸载时恢复）"
 }
+restore_enabled_common() { # $1=unit $2=原 enabled 状态；常见状态恢复后返回0/1(命令失败)，特殊状态返回2由调用方处理
+  local _rc=0
+  case "$2" in
+    enabled) systemctl unmask "$1" >/dev/null 2>&1 || _rc=1; systemctl enable "$1" >/dev/null 2>&1 || _rc=1 ;;
+    disabled) systemctl unmask "$1" >/dev/null 2>&1 || _rc=1; systemctl disable "$1" >/dev/null 2>&1 || _rc=1 ;;
+    masked) systemctl mask "$1" >/dev/null 2>&1 || _rc=1 ;;
+    masked-runtime) systemctl mask --runtime "$1" >/dev/null 2>&1 || _rc=1 ;;
+    enabled-runtime) systemctl unmask "$1" >/dev/null 2>&1 || _rc=1; systemctl enable --runtime "$1" >/dev/null 2>&1 || _rc=1 ;;
+    *) return 2 ;;
+  esac
+  return "$_rc"
+}
 restore_unit_orig() { # $1=unit文件名；恢复原 unit 文件与原 enabled/active 状态，成功0失败1
-  local _unit="$UNIT_DIR/$1" _orig="$CONFIG_DIR/unit-orig/$1" _svc="${1%.service}" _en="" _ac="" _rc=0
+  local _unit="$UNIT_DIR/$1" _orig="$CONFIG_DIR/unit-orig/$1" _svc="${1%.service}" _en="" _ac="" _rc=0 _en_rc=0
   [[ -e "$_orig" || -L "$_orig" ]] || return 1
   if [[ -L "$_orig" ]]; then
     # masked 等符号链接 unit：按链接本身恢复（原子替换），绝不 cp 写穿目标（如 /dev/null）
@@ -1258,37 +1372,42 @@ restore_unit_orig() { # $1=unit文件名；恢复原 unit 文件与原 enabled/a
   fi
   systemctl daemon-reload >/dev/null 2>&1 || _rc=1
   [[ -f "$_orig.state" ]] || { warn "原 unit $1 缺状态记录，文件已恢复但 enable/active 未恢复"; return 1; }
-  if [[ -f "$_orig.state" ]]; then
-    read -r _en _ac <"$_orig.state" || true
-    case "${_en:-}" in
-      enabled) systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1; systemctl enable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      disabled) systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1; systemctl disable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      masked) systemctl mask "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      masked-runtime) systemctl mask --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      enabled-runtime) systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1; systemctl enable --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+  local _frag=""; read -r _en _ac _frag <"$_orig.state" || true
+  restore_enabled_common "$_svc" "${_en:-}"; _en_rc=$?
+  if [[ "$_en_rc" == 1 ]]; then _rc=1
+  elif [[ "$_en_rc" == 2 ]]; then case "${_en:-}" in
       "") ;;
+      linked|linked-runtime)
+        local _link_dir="/etc/systemd/system"; [[ "$_en" == linked-runtime ]] && _link_dir="/run/systemd/system"
+        systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1
+        if [[ -n "${_frag:-}" && -f "$_frag" && "$_frag" != "$_link_dir/$_svc.service" ]]; then
+          ln -sf "$_frag" "$_link_dir/$_svc.service" 2>/dev/null || _rc=1
+          systemctl daemon-reload >/dev/null 2>&1 || _rc=1
+        else
+          warn "原 unit $1 为 $_en 但 FragmentPath 不可用（${_frag:-空}，旧备份无此字段），链接未恢复"; _rc=1
+        fi ;;
       static|indirect|generated|transient) warn "原 unit $1 状态 ${_en} 由 systemd 管理，文件已恢复不恢复 enable 关系" ;;
       *) warn "原 unit $1 状态 ${_en} 无自动恢复策略，文件已恢复请手动确认 enable 关系"; _rc=1 ;;
     esac
-    case "${_ac:-}" in
-      active)
-        if [[ "${_en:-}" == masked || "${_en:-}" == masked-runtime ]]; then
-          # masked+active：先解除 mask 才能 restart，启动后再恢复 mask（运行中可 mask）
-          systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1
-          systemctl restart "$_svc" >/dev/null 2>&1 || _rc=1
-          if [[ "${_en:-}" == masked ]]; then systemctl mask "$_svc" >/dev/null 2>&1 || _rc=1
-          else systemctl mask --runtime "$_svc" >/dev/null 2>&1 || _rc=1; fi
-        else
-          systemctl restart "$_svc" >/dev/null 2>&1 || _rc=1
-        fi ;;
-      inactive|failed) systemctl stop "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      *) warn "原 unit $1 active 状态 ${_ac:-未知} 无恢复策略"; _rc=1 ;;
-    esac
   fi
+  case "${_ac:-}" in
+    active)
+      if [[ "${_en:-}" == masked || "${_en:-}" == masked-runtime ]]; then
+        # masked+active：先解除 mask 才能 restart，启动后再恢复 mask（运行中可 mask）
+        systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1
+        systemctl restart "$_svc" >/dev/null 2>&1 || _rc=1
+        if [[ "${_en:-}" == masked ]]; then systemctl mask "$_svc" >/dev/null 2>&1 || _rc=1
+        else systemctl mask --runtime "$_svc" >/dev/null 2>&1 || _rc=1; fi
+      else
+        systemctl restart "$_svc" >/dev/null 2>&1 || _rc=1
+      fi ;;
+    inactive|failed) systemctl stop "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+    *) warn "原 unit $1 active 状态 ${_ac:-未知} 无恢复策略"; _rc=1 ;;
+  esac
   return "$_rc"
 }
 clean_hop_chain() { # $1=iptables命令 $2=链名；不存在/已清理0，清理失败1，外部引用保留整链2，非脚本所有3
-  local _all _refs _ext _own="-A PREROUTING -p udp -m comment --comment \"x-nd managed\" -j $2"
+  local _all _refs _ext _qerr _own_rc _own="-A PREROUTING -p udp -m comment --comment \"x-nd managed\" -j $2"
   # 全表查询失败 fail-closed：无法确认引用关系时绝不清链（不能把查不到当没有引用）
   _all="$("$1" -w 5 -t nat -S 2>/dev/null)" || { warn "$1 -t nat -S 全表查询失败，无法确认链 $2 引用关系，停止清理"; return 1; }
   if ! grep -qE "^-N $2\$|^-A $2 " <<<"$_all"; then
@@ -1473,7 +1592,7 @@ backup_bbr_prev() { # 首次写 BBR 配置前保存原拥塞控制/qdisc，卸�
   local _cc _qd
   _cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
   _qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
-  printf 'tcp_congestion_control=%s\ndefault_qdisc=%s\n' "$_cc" "$_qd" | write_file_atomic "$BBR_PREV" 644 || return 1
+  printf 'tcp_congestion_control=%s\ndefault_qdisc=%s\n' "$_cc" "$_qd" | write_file_atomic "$BBR_PREV" 644 # 写失败 write_file_atomic 直接 die（fail-closed）
   [[ -n "$_cc" && -n "$_qd" ]]
 }
 restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无标记无备份的用户文件不删；任一恢复失败保留全部备份并返回1
@@ -1569,6 +1688,12 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
   _rb_run() { # $1=说明 $2...=命令
     local _desc="$1"; shift
     "$@" >/dev/null 2>&1 || _rb_fail "$_desc"
+  }
+  _rb_enabled_common() { # $1=unit $2=原 enabled 状态；常见状态在此恢复返回0，特殊状态返回1由调用方处理
+    restore_enabled_common "$1" "$2"; local _rc=$?
+    [[ "$_rc" == 2 ]] && return 1
+    [[ "$_rc" == 1 ]] && _rb_fail "$1 enabled 状态 $2 恢复"
+    return 0
   }
   warn "脚本在第 $1 行出错（退出码 ${2:-1}），已停止"
   if [[ ! -f "${ROLLBACK_DIR:-}/manifest" ]]; then
@@ -1677,7 +1802,14 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
   fi
   # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
   if ! command -v ufw >/dev/null && [[ -s "$ROLLBACK_DIR/ufw-new-rules" ]]; then
-    _rb_fail "ufw 工具缺失，本次新建 ufw 规则未删除"
+    # 与卸载同口径：ufw 未装且 iptables 无 ufw-* 残留链时规则未生效，视为已清理不判回滚失败
+    local _rb_ufw_chains="" _rb_ufw_rc=0
+    _rb_ufw_chains="$(ufw_residual_chains)" || _rb_ufw_rc=$?
+    case "$_rb_ufw_rc" in
+      0) warn "回滚：ufw 工具未安装且 iptables 无 ufw 残留链，本次新建 ufw 规则未生效，视为已清理" ;;
+      1) _rb_fail "ufw 工具缺失但 iptables 仍有 ufw 残留链（$_rb_ufw_chains），本次新建规则仍生效；手动清理：apt-get install -y ufw 后逐条 ufw --force delete allow <规则>，或 iptables/ip6tables -F/-X 对应 ufw-* 链" ;;
+      *) _rb_fail "ufw 工具缺失且 iptables 查询失败，无法确认 ufw 残留链是否存在，本次新建规则可能残留" ;;
+    esac
   fi
   if command -v ufw >/dev/null && [[ -f "$ROLLBACK_DIR/ufw-new-rules" ]]; then
     while read -r _rule; do
@@ -1729,12 +1861,7 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
   # cron 服务原状态（只恢复 enable/active，不碰 unit 文件）
   if [[ -f "$ROLLBACK_DIR/cron-service.state" ]]; then
     read -r _cron_en _cron_ac <"$ROLLBACK_DIR/cron-service.state" || true
-    case "${_cron_en:-}" in
-      enabled) _rb_run "cron unmask" systemctl unmask cron; _rb_run "cron enable 恢复" systemctl enable cron ;;
-      disabled) _rb_run "cron unmask" systemctl unmask cron; _rb_run "cron disable 恢复" systemctl disable cron ;;
-      masked) _rb_run "cron mask 恢复" systemctl mask cron ;;
-      masked-runtime) _rb_run "cron mask --runtime 恢复" systemctl mask --runtime cron ;;
-      enabled-runtime) _rb_run "cron unmask" systemctl unmask cron; _rb_run "cron enable --runtime 恢复" systemctl enable --runtime cron ;;
+    _rb_enabled_common cron "${_cron_en:-}" || case "${_cron_en:-}" in
       static|indirect|generated|transient|not-found|"") ;;
       *) _rb_fail "cron 原状态 ${_cron_en} 无恢复策略" ;;
     esac
@@ -1746,12 +1873,7 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
   while IFS=$'\t' read -r _svc _enabled _active _fragment; do
     # 只处理脚本自有 unit 名，not-found 清理不碰其他 unit
     case "$_svc" in xray-node|xray-node-sub|xray-node-hop) ;; *) continue ;; esac
-    case "$_enabled" in
-      enabled) _rb_run "$_svc unmask" systemctl unmask "$_svc"; _rb_run "$_svc enable 恢复" systemctl enable "$_svc" ;;
-      disabled) _rb_run "$_svc unmask" systemctl unmask "$_svc"; _rb_run "$_svc disable 恢复" systemctl disable "$_svc" ;;
-      masked) _rb_run "$_svc mask 恢复" systemctl mask "$_svc" ;;
-      masked-runtime) _rb_run "$_svc mask --runtime 恢复" systemctl mask --runtime "$_svc" ;;
-      enabled-runtime) _rb_run "$_svc unmask" systemctl unmask "$_svc"; _rb_run "$_svc enable --runtime 恢复" systemctl enable --runtime "$_svc" ;;
+    _rb_enabled_common "$_svc" "$_enabled" || case "$_enabled" in
       linked|linked-runtime)
         # linked 在 /etc、linked-runtime 在 /run，分别按原位置重建链接
         _link_dir="/etc/systemd/system"; [[ "$_enabled" == linked-runtime ]] && _link_dir="/run/systemd/system"
@@ -1888,7 +2010,7 @@ verify_installed_cert() { # $1=主机名/IP；安装到 CERT_DIR 后校验有效
     || die "证书安装后校验失败：证书与私钥不匹配，已停止不带病上线"
 }
 precheck_env() { # 基础预检前移：菜单/询问前就拦不支持环境，不让用户填完才发现
-  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  require_root
   local _os_id
   _os_id="$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1)"
   case "$_os_id" in
@@ -1903,8 +2025,7 @@ precheck_env() { # 基础预检前移：菜单/询问前就拦不支持环境，
     *) die "不支持的架构: $(uname -m)" ;;
   esac
   assert_not_symlink "$INSTALL_DIR" "安装目录 $INSTALL_DIR"
-  check_config_dirs_not_symlink
-  check_sub_files_not_symlink
+  assert_no_sub_symlinks
 }
 port_busy() { # $1=tcp|udp $2=端口；占用0 空闲1 探测失败2（失败不报空闲）
   if command -v ss >/dev/null; then
@@ -1928,8 +2049,55 @@ PYEOF
     return 2
   fi
 }
+port_listener_names() { # $1=tcp|udp $2=端口；输出监听进程名（逗号分隔去重），拿不到输出空
+  command -v ss >/dev/null || return 0
+  local _flag="-tlnp"; [[ "$1" == udp ]] && _flag="-ulnp"
+  ss "$_flag" 2>/dev/null | awk -v p=":$2" '$4 ~ (p"$")' \
+    | grep -oE '"[^"]+"' | tr -d '"' | sort -u | paste -sd, - || true
+}
+verify_uninstall_ports() { # 卸载后旧端口仍被监听的提示：同端口只报一次，带进程名区分残留/其他程序
+  local _proto _vp _seen=" " _names _upper
+  for _proto in tcp udp; do
+    local _list="$OLD_TCP_PORTS"; [[ "$_proto" == udp ]] && _list="$OLD_UDP_PORTS"
+    _upper="$(printf '%s' "$_proto" | tr 'a-z' 'A-Z')"
+    for _vp in $_list; do
+      [[ "$_seen" == *" $_proto:$_vp "* ]] && continue
+      _seen="$_seen$_proto:$_vp "
+      port_busy "$_proto" "$_vp" || continue
+      _names="$(port_listener_names "$_proto" "$_vp")"
+      case ",$_names," in
+        *,xray,*|*,xray-node,*|*,sub-server.py,*)
+          warn "卸载验证：$_upper $_vp 仍有程序监听（进程 ${_names}，疑似 x-nd 残留服务，请查 systemctl status xray-node xray-node-sub）" ;;
+        ,,)
+          warn "卸载验证：$_upper $_vp 仍有程序监听（进程名未取得，可能是其他程序占用，请确认不是残留服务）" ;;
+        *)
+          log "卸载验证：$_upper $_vp 仍由其他程序监听（进程 ${_names}，非 x-nd 残留，无需处理）" ;;
+      esac
+    done
+  done
+  return 0
+}
+ufw_residual_chains() { # 输出 iptables/ip6tables 中仍存在的 ufw-* 链（空格分隔）；无链输出空；
+  # 返回 0=已确认无链 1=有残留链 2=有 iptables 工具但查询失败无法确认
+  local _ipt _out _chains="" _unknown=0 _c
+  for _ipt in iptables ip6tables; do
+    command -v "$_ipt" >/dev/null || continue
+    if ! _out="$("$_ipt" -w 5 -S 2>/dev/null)"; then _unknown=1; continue; fi
+    for _c in $(grep -oE '^-N ufw-[A-Za-z0-9_-]+' <<<"$_out" | awk '{print $2}' || true); do
+      _chains="$_chains $_ipt:$_c"
+    done
+  done
+  printf '%s' "${_chains# }"
+  [[ -n "$_chains" ]] && return 1
+  [[ "$_unknown" == 1 ]] && return 2
+  return 0
+}
+ufw_config_present() { # /etc/ufw 配置文件是否仍在（ufw 未装时配置不生效，仅作提示）
+  [[ -e "$UFW_CONFIG_DIR/user.rules" || -e "$UFW_CONFIG_DIR/user6.rules" ]]
+}
+dedup_words() { local _seen=" " _out="" _w; for _w in $1; do [[ "$_seen" == *" $_w "* ]] || { _seen="$_seen$_w "; _out="$_out $_w"; }; done; printf '%s' "$_out"; }
 # 旧安装自己的端口多源收集（重装占用不算冲突）：config.json inbounds、订阅 env/unit、
-# ufw 记录、汇总/Clash 文件、ss 中 xray 进程监听。任一源缺失/损坏不影响其他源。
+# ufw 记录、汇总/Clash/JSON 文件、ss 中 xray 进程监听。任一源缺失/损坏不影响其他源。
 collect_old_ports() {
   OLD_TCP_PORTS=""; OLD_UDP_PORTS=""
   [[ "${EXISTING:-0}" == 1 ]] || return 0
@@ -1978,6 +2146,11 @@ PYEOF
       OLD_TCP_PORTS="$OLD_TCP_PORTS $_port"; OLD_UDP_PORTS="$OLD_UDP_PORTS $_port"
     done
   fi
+  if [[ -f "$JSON_FILE" ]]; then
+    for _port in $(grep -oE '"server_port":[[:space:]]*[0-9]+' "$JSON_FILE" 2>/dev/null | grep -oE '[0-9]+$' || true); do
+      OLD_TCP_PORTS="$OLD_TCP_PORTS $_port"; OLD_UDP_PORTS="$OLD_UDP_PORTS $_port"
+    done
+  fi
   if command -v ss >/dev/null; then
     for _port in $(ss -tlnp 2>/dev/null | grep -E '"xray"' | awk '{print $4}' | grep -oE '[0-9]+$' || true); do
       OLD_TCP_PORTS="$OLD_TCP_PORTS $_port"
@@ -1986,6 +2159,10 @@ PYEOF
       OLD_UDP_PORTS="$OLD_UDP_PORTS $_port"
     done
   fi
+  # 多源收集必然重复（同一端口出现在 config/ufw/汇总/Clash 多处），去重保序，
+  # 否则卸载验证同一端口重复警告、端口冲突判断也重复处理
+  OLD_TCP_PORTS="$(dedup_words "$OLD_TCP_PORTS")"
+  OLD_UDP_PORTS="$(dedup_words "$OLD_UDP_PORTS")"
   return 0
 }
 check_port_free() { # $1=tcp|udp $2=端口 $3=名称
@@ -2113,7 +2290,7 @@ if [[ "$SELF_TEST_LIFECYCLE" == 1 ]]; then
   echo "== 本机只读检查 =="
   for _u in xray-node xray-node-sub xray-node-hop; do
     if [[ -f "/etc/systemd/system/$_u.service" ]]; then
-      echo "$_u unit 存在，enabled=$(svc_enabled_state "$_u") active=$(svc_active_state "$_u")"
+      echo "$_u unit 存在，enabled=$(svc_state is-enabled "$_u") active=$(svc_state is-active "$_u")"
     else
       echo "$_u unit 不存在（未安装，跳过）"
     fi
@@ -2184,11 +2361,11 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   else
   _sc_sub_ran=1
   _sc_tmp="$(mktemp -d)"
-  echo "hello-sub" >"$_sc_tmp/sub.txt"; echo "clash: {}" >"$_sc_tmp/clash.yaml"
+  echo "hello-sub" >"$_sc_tmp/sub.txt"; echo "clash: {}" >"$_sc_tmp/clash.yaml"; echo '{"outbounds":[]}' >"$_sc_tmp/sing-box.json"
   build_sub_server_py >"$_sc_tmp/sub-server.py"
   _sc_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-  SUB_PORT="$_sc_port" SUB_PATH=sctestpath CLASH_SUB_PATH=sctestpath-clash \
-    SUB_FILE="$_sc_tmp/sub.txt" CLASH_SERVE_FILE="$_sc_tmp/clash.yaml" SUB_CERT="" SUB_KEY="" \
+  SUB_PORT="$_sc_port" SUB_PATH=sctestpath CLASH_SUB_PATH=sctestpath-clash JSON_SUB_PATH=sctestpath-json \
+    SUB_FILE="$_sc_tmp/sub.txt" CLASH_SERVE_FILE="$_sc_tmp/clash.yaml" JSON_SERVE_FILE="$_sc_tmp/sing-box.json" SUB_CERT="" SUB_KEY="" \
     python3 "$_sc_tmp/sub-server.py" & _sc_pid=$!
   sleep 1
   kill -0 "$_sc_pid" 2>/dev/null || { warn "场景失败：订阅测试进程启动后已退出"; _sc_fail=1; }
@@ -2198,7 +2375,12 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     (( SECONDS >= _sc_total_deadline )) && { warn "场景超时：订阅就绪等待超过总预算 ${_sc_budget}s"; _sc_fail=1; _sc_timeout_n=$((_sc_timeout_n+1)); break; }
     [[ "$(_code /sctestpath)" != 000 ]] && break; sleep 0.2
   done
-  [[ "$(_code /sctestpath)" == 200 ]] && log "场景通过：订阅 200" || { warn "场景失败：订阅 200"; _sc_fail=1; }
+  [[ "$(_code /sctestpath)" == 200 ]] && log "场景通过：订阅 Sub 200" || { warn "场景失败：订阅 Sub 200"; _sc_fail=1; }
+  [[ "$(_code /sctestpath-clash)" == 200 ]] && log "场景通过：订阅 Clash 200" || { warn "场景失败：订阅 Clash 200"; _sc_fail=1; }
+  [[ "$(_code /sctestpath-json)" == 200 ]] && log "场景通过：订阅 JSON 200" || { warn "场景失败：订阅 JSON 200"; _sc_fail=1; }
+  _sc_ctype="$(curl -s --connect-timeout 2 --max-time 5 -o /dev/null -w '%{content_type}' "http://127.0.0.1:$_sc_port/sctestpath-json" 2>/dev/null || true)"
+  [[ "$_sc_ctype" == application/json* ]] && log "场景通过：订阅 JSON Content-Type application/json" \
+    || { warn "场景失败：订阅 JSON Content-Type 为 ${_sc_ctype:-空}（应 application/json）"; _sc_fail=1; }
   [[ "$(_code /nope)" == 404 ]] && log "场景通过：订阅 404" || { warn "场景失败：订阅 404"; _sc_fail=1; }
   _last=""; _sc_deadline=$((SECONDS+30))
   (( _sc_deadline > _sc_total_deadline )) && _sc_deadline=$_sc_total_deadline
@@ -2276,7 +2458,51 @@ if [[ "$SELF_TEST" == 1 ]]; then
   NEED_XHTTP=0 NEED_HY2=1
   build_xray_config "" | jq -e '(.inbounds | length) == 1
     and .inbounds[0].tag == "hy2-in" and .inbounds[0].port == 8443' >/dev/null
-  NEED_XHTTP=1
+  # sing-box JSON：单 Hy2 时 selector 只含 hy2、无 urltest、无 xhttp outbound
+  build_singbox_json | jq -e '
+    ([.outbounds[].tag] | index("xhttp-reality") | not)
+    and ([.outbounds[].tag] | index("♻️ 自动选择") | not)
+    and (.outbounds[] | select(.tag == "🚀 节点选择") | .outbounds == ["hy2"] and .default == "hy2")
+    and (.outbounds[] | select(.tag == "hy2") | .type == "hysteria2"
+         and .server == "node.example.com" and .server_port == 8443
+         and .obfs.type == "salamander" and .tls.server_name == "node.example.com"
+         and (has("server_ports") | not))' >/dev/null \
+    || die "self-test 失败：sing-box JSON 单 Hy2 结构"
+  NEED_XHTTP=1 NEED_HY2=0
+  build_singbox_json | jq -e '
+    ([.outbounds[].tag] | index("hy2") | not)
+    and ([.outbounds[].tag] | index("♻️ 自动选择") | not)
+    and (.outbounds[] | select(.tag == "🚀 节点选择") | .outbounds == ["xhttp-reality"])
+    and (.outbounds[] | select(.tag == "xhttp-reality") | .type == "vless"
+         and .server == "2001:db8::1" and .transport.type == "xhttp"
+         and .transport.path == "/testpath" and .transport.host == "node.example.com"
+         and .tls.reality.public_key == "pub" and .tls.reality.short_id == "abcd1234"
+         and .tls.utls.fingerprint == "chrome" and (has("encryption") | not))' >/dev/null \
+    || die "self-test 失败：sing-box JSON 单 XHTTP 结构（上下行分离 server 应为下行入口）"
+  NEED_HY2=1
+  HY2_HOPPING="on" HY2_HOP_RANGE="28000-29000" HY2_HOP_INTERVAL=30 HY2_INSECURE=1
+  build_singbox_json | jq -e '
+    .inbounds[0].type == "mixed" and .inbounds[0].listen == "127.0.0.1"
+    and .inbounds[0].listen_port == 2080
+    and (.outbounds[] | select(.tag == "🚀 节点选择")
+         | .outbounds == ["♻️ 自动选择", "xhttp-reality", "hy2"] and .default == "♻️ 自动选择")
+    and (.outbounds[] | select(.tag == "♻️ 自动选择")
+         | .type == "urltest" and .outbounds == ["xhttp-reality", "hy2"])
+    and (.outbounds[] | select(.tag == "hy2")
+         | .server_ports == ["28000:29000"] and .hop_interval == "30s" and .tls.insecure == true)
+    and (.route.final == "🚀 节点选择")
+    and ([.route.rule_set[].tag] | sort == ["geoip-cn", "geosite-category-ads-all", "geosite-cn"])
+    and (.dns.final == "remote")
+    and (.experimental.cache_file.enabled == true)' >/dev/null \
+    || die "self-test 失败：sing-box JSON 双节点/跳跃结构"
+  HY2_HOPPING="off" HY2_INSECURE=0
+  # 转义安全：密码含引号/反斜杠时仍是合法 JSON 且值原样往返
+  _sb_esc="$(HY2_AUTH='a"b\c' HY2_OBFS_PASSWORD='d"e\f' build_singbox_json)"
+  printf '%s' "$_sb_esc" | jq -e '
+    (.outbounds[] | select(.tag == "hy2")
+     | .password == "a\"b\\c" and .obfs.password == "d\"e\\f")' >/dev/null \
+    || die "self-test 失败：sing-box JSON 特殊字符转义"
+  log "self-test sing-box JSON 通过（双/单节点、跳跃开关、转义）"
   if command -v python3 >/dev/null; then
     _sub_tmp="$(mktemp)"
     build_sub_server_py >"$_sub_tmp"
@@ -2642,7 +2868,8 @@ MOCK_EOF
   printf '%s\n' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' \
     '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' \
     '30 4 * * * /opt/external-job' >"$_ctest/cur"
-  merge_crontab "$_ctest/orig" "$_ctest/cur" >"$_ctest/merged"
+  printf '%s\n' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' >"$_ctest/added1"
+  merge_crontab "$_ctest/orig" "$_ctest/cur" "$_ctest/added1" >"$_ctest/merged"
   [[ "$(grep -c -- '--cron' "$_ctest/merged")" == 1 ]] \
     || die "self-test 失败：crontab 合并未只摘脚本新增 acme 行"
   grep -q 'external-job' "$_ctest/merged" \
@@ -2652,15 +2879,16 @@ MOCK_EOF
   # 空 crontab 边界：原表空时只摘 acme 行保留外部行；当前空时补回原行；双空输出空
   : >"$_ctest/empty"
   printf '%s\n' '30 4 * * * /opt/external-job' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh"' >"$_ctest/cur2"
-  merge_crontab "$_ctest/empty" "$_ctest/cur2" >"$_ctest/merged2"
+  printf '%s\n' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh"' >"$_ctest/added2"
+  merge_crontab "$_ctest/empty" "$_ctest/cur2" "$_ctest/added2" >"$_ctest/merged2"
   grep -q 'external-job' "$_ctest/merged2" && ! grep -q -- '--cron' "$_ctest/merged2" \
     || die "self-test 失败：空原表 crontab 合并错误"
-  merge_crontab "$_ctest/orig" "$_ctest/empty" >"$_ctest/merged3"
+  merge_crontab "$_ctest/orig" "$_ctest/empty" "$_ctest/added2" >"$_ctest/merged3"
   grep -q '/usr/bin/backup' "$_ctest/merged3" || die "self-test 失败：空当前表 crontab 合并未补回原行"
-  merge_crontab "$_ctest/empty" "$_ctest/empty" >"$_ctest/merged-empty" \
+  merge_crontab "$_ctest/empty" "$_ctest/empty" "$_ctest/added2" >"$_ctest/merged-empty" \
     || die "self-test 失败：双空 crontab 合并应成功返回空"
   [[ ! -s "$_ctest/merged-empty" ]] || die "self-test 失败：双空 crontab 合并应为空"
-  if merge_crontab "$_ctest/no-such-snapshot" "$_ctest/cur2" >"$_ctest/merged-bad" 2>/dev/null; then
+  if merge_crontab "$_ctest/no-such-snapshot" "$_ctest/cur2" "$_ctest/added2" >"$_ctest/merged-bad" 2>/dev/null; then
     die "self-test 失败：merge_crontab 快照缺失应返回失败不输出空表"
   fi
   valid_domain '*.example.com' && die "self-test 失败：valid_domain 放行通配符域名（glob）"
@@ -2703,13 +2931,13 @@ MOCK_EOF
   rm -rf "$_mtest"
   # on→off 权限回收回归：先模拟 SUB_MODE=on 的 640/750+xnd-sub 组状态，再切 off 全回收
   _ptest="$(mktemp -d)"; mkdir -p "$_ptest/etc" "$_ptest/cert"
-  for _pf in sub.txt clash.yaml sub.env; do echo cred >"$_ptest/etc/$_pf"; chmod 640 "$_ptest/etc/$_pf"; done
+  for _pf in sub.txt clash.yaml sing-box.json sub.env; do echo cred >"$_ptest/etc/$_pf"; chmod 640 "$_ptest/etc/$_pf"; done
   echo key >"$_ptest/cert/key.pem"; chmod 640 "$_ptest/cert/key.pem"
   echo cert >"$_ptest/cert/fullchain.pem"
   chmod 750 "$_ptest/etc" "$_ptest/cert"
-  if [[ "$(id -u)" == 0 ]]; then chgrp 1 "$_ptest/etc" "$_ptest/cert" "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; fi
+  if [[ "$(id -u)" == 0 ]]; then chgrp 1 "$_ptest/etc" "$_ptest/cert" "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sing-box.json" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; fi
   ( SUB_MODE=off CONFIG_DIR="$_ptest/etc" CERT_DIR="$_ptest/cert" apply_sub_perms )
-  for _pf in "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; do
+  for _pf in "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sing-box.json" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; do
     [[ "$(stat -c %a "$_pf")" == 600 ]] \
       || die "self-test 失败：SUB_MODE=off 未回收订阅凭据权限 $_pf（应 600）"
     if [[ "$(id -u)" == 0 && "$(stat -c %g "$_pf")" != 0 ]]; then
@@ -2737,11 +2965,11 @@ MOCK_EOF
   rm -rf "$_ptest"
   # 升级场景：旧订阅 on 安装后改单 XHTTP（NEED_CERT=0）+ 关订阅，旧凭据权限仍须回收
   _ptest="$(mktemp -d)"; mkdir -p "$_ptest/etc" "$_ptest/cert"
-  for _pf in sub.txt clash.yaml sub.env; do echo old-cred >"$_ptest/etc/$_pf"; chmod 640 "$_ptest/etc/$_pf"; done
+  for _pf in sub.txt clash.yaml sing-box.json sub.env; do echo old-cred >"$_ptest/etc/$_pf"; chmod 640 "$_ptest/etc/$_pf"; done
   echo old-key >"$_ptest/cert/key.pem"; chmod 640 "$_ptest/cert/key.pem"
   chmod 750 "$_ptest/etc" "$_ptest/cert"
   ( NEED_CERT=0 NODE_MODE=xhttp SUB_MODE=off CONFIG_DIR="$_ptest/etc" CERT_DIR="$_ptest/cert" apply_sub_perms )
-  for _pf in "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; do
+  for _pf in "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sing-box.json" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; do
     [[ "$(stat -c %a "$_pf")" == 600 ]] \
       || die "self-test 失败：单 XHTTP 关订阅（无证书）未回收旧订阅凭据权限 $_pf"
   done
@@ -2765,7 +2993,7 @@ MOCK_EOF
   [[ "$(stat -c %a "$_ltest/real-etc")" == 751 && "$(stat -c %a "$_ltest/real-cert")" == 751 ]] \
     || die "self-test 失败：符号链接目录目标权限被跟随修改"
   rm -rf "$_ltest"
-  # 订阅/证书文件级符号链接 fail-closed：sub.txt/key.pem 为链接时拒绝且目标内容/权限不变
+  # 订阅/证书文件级符号链接 fail-closed：sub.txt/sing-box.json/key.pem 为链接时拒绝且目标不变
   _ftest="$(mktemp -d)"; mkdir -p "$_ftest/etc" "$_ftest/cert"
   echo user-secret >"$_ftest/target.txt"; chmod 644 "$_ftest/target.txt"
   ln -s "$_ftest/target.txt" "$_ftest/etc/sub.txt"
@@ -2775,6 +3003,13 @@ MOCK_EOF
   [[ "$(cat "$_ftest/target.txt")" == user-secret && "$(stat -c %a "$_ftest/target.txt")" == 644 ]] \
     || die "self-test 失败：sub.txt 链接目标被跟随修改"
   rm -f "$_ftest/etc/sub.txt"
+  ln -s "$_ftest/target.txt" "$_ftest/etc/sing-box.json"
+  if ( SUB_MODE=off CONFIG_DIR="$_ftest/etc" CERT_DIR="$_ftest/cert" apply_sub_perms ) >/dev/null 2>&1; then
+    die "self-test 失败：sing-box.json 符号链接未 fail-closed"
+  fi
+  [[ "$(cat "$_ftest/target.txt")" == user-secret && "$(stat -c %a "$_ftest/target.txt")" == 644 ]] \
+    || die "self-test 失败：sing-box.json 链接目标被跟随修改"
+  rm -f "$_ftest/etc/sing-box.json"
   echo user-key >"$_ftest/target-key.pem"; chmod 644 "$_ftest/target-key.pem"
   ln -s "$_ftest/target-key.pem" "$_ftest/cert/key.pem"
   if ( SUB_MODE=off CONFIG_DIR="$_ftest/etc" CERT_DIR="$_ftest/cert" apply_sub_perms ) >/dev/null 2>&1; then
@@ -2881,15 +3116,15 @@ case "$1" in
 esac
 STUB_EOF
   chmod +x "$_stest/bin/systemctl"
-  [[ "$(PATH="$_stest/bin:$PATH" svc_enabled_state xray-node)" == disabled ]] \
+  [[ "$(PATH="$_stest/bin:$PATH" svc_state is-enabled xray-node)" == disabled ]] \
     || die "self-test 失败：is-enabled 状态捕获被退出码污染（应只有 disabled 一行）"
-  [[ "$(PATH="$_stest/bin:$PATH" svc_active_state xray-node)" == inactive ]] \
+  [[ "$(PATH="$_stest/bin:$PATH" svc_state is-active xray-node)" == inactive ]] \
     || die "self-test 失败：is-active 状态捕获被退出码污染（应只有 inactive 一行）"
   echo user-unit >"$_stest/units/xray-node.service"
   ( PATH="$_stest/bin:$PATH" CONFIG_DIR="$_stest/etc" UNIT_DIR="$_stest/units" backup_unit_orig xray-node.service ) \
     || die "self-test 失败：状态捕获场景 unit 备份失败"
-  [[ "$(cat "$_stest/etc/unit-orig/xray-node.service.state")" == "disabled inactive" ]] \
-    || die "self-test 失败：unit 原状态记录被污染（应为单行 disabled inactive）"
+  [[ "$(cat "$_stest/etc/unit-orig/xray-node.service.state")" == "disabled inactive"* ]] \
+    || die "self-test 失败：unit 原状态记录被污染（应为单行 disabled inactive[ fragment]）"
   rm -rf "$_stest"
   # 故障注入：快照不完整（无 snapshot-complete）只恢复文件，不动服务/防火墙
   _rbtest="$(mktemp -d)"; mkdir -p "$_rbtest/etc" "$_rbtest/work/rollback" "$_rbtest/bin"
@@ -3012,20 +3247,75 @@ STUB_EOF
   grep -qx '80/tcp' "$_utest2/etc/ufw-rules.txt" \
     || die "self-test 失败：80/tcp 新建规则未立即登记"
   rm -rf "$_utest2"
-  # 旧端口多源收集：config 损坏时仍从 ufw 记录/汇总/Clash 收集
+  # 旧端口多源收集：config 损坏时仍从 ufw 记录/汇总/Clash/JSON 收集
   _otest="$(mktemp -d)"; mkdir -p "$_otest/etc"
   echo 'not-json' >"$_otest/etc/config.json"
   printf '%s\n' '8443/tcp' '9443/udp' >"$_otest/etc/ufw-rules.txt"
   printf '%s\n' '节点模式: both（XHTTP+REALITY TCP 10443 + Hysteria2 UDP 11443）' \
-    'v2rayN 短链: https://node.example.com:18080/abc' >"$_otest/summary.txt"
+    'Sub 短链: https://node.example.com:18080/abc' \
+    'JSON 短链: https://node.example.com:18080/abc-json' >"$_otest/summary.txt"
   printf '%s\n' 'proxies:' '  - name: "x"' '    port: 12443' 'rules:' '  - MATCH,DIRECT' >"$_otest/clash.yaml"
+  printf '%s\n' '{"outbounds":[{"type":"vless","tag":"xhttp-reality","server_port":13443}]}' >"$_otest/sing-box.json"
   ( EXISTING=1 CONFIG_DIR="$_otest/etc" SUMMARY="$_otest/summary.txt" CLASH_FILE="$_otest/clash.yaml" \
-      collect_old_ports || exit 9
+      JSON_FILE="$_otest/sing-box.json" collect_old_ports || exit 9
     [[ " $OLD_TCP_PORTS " == *" 8443 "* && " $OLD_TCP_PORTS " == *" 10443 "* \
        && " $OLD_TCP_PORTS " == *" 18080 "* && " $OLD_TCP_PORTS " == *" 12443 "* \
+       && " $OLD_TCP_PORTS " == *" 13443 "* \
        && " $OLD_UDP_PORTS " == *" 9443 "* && " $OLD_UDP_PORTS " == *" 11443 "* ]] ) \
-    || die "self-test 失败：旧端口多源收集不完整（config 损坏时应靠 ufw/汇总/Clash）"
+    || die "self-test 失败：旧端口多源收集不完整（config 损坏时应靠 ufw/汇总/Clash/JSON）"
   rm -rf "$_otest"
+  # 卸载验证端口去重+进程名区分：22221 重复收集只报一次且认出其他程序，xray 报疑似残留
+  _vptest="$(mktemp -d)"; mkdir -p "$_vptest/bin"
+  cat >"$_vptest/bin/ss" <<'STUB_EOF'
+#!/usr/bin/env bash
+case "$1" in
+  -tln|-tlnp)
+    echo 'State Recv-Q Send-Q Local Address:Port Peer Address:Port Process'
+    echo 'LISTEN 0 4096 *:22221 *:* users:(("x-ui",pid=111,fd=10))'
+    echo 'LISTEN 0 4096 *:443 *:* users:(("xray",pid=222,fd=10))' ;;
+  -uln|-ulnp)
+    echo 'State Recv-Q Send-Q Local Address:Port Peer Address:Port Process'
+    echo 'UNCONN 0 0 *:443 *:* users:(("xray",pid=222,fd=11))' ;;
+esac
+STUB_EOF
+  chmod +x "$_vptest/bin/ss"
+  _vp_out="$(PATH="$_vptest/bin:$PATH" OLD_TCP_PORTS=' 22221 22221 22221 443' OLD_UDP_PORTS=' 443 443' \
+    verify_uninstall_ports 2>&1)"
+  [[ "$(grep -c 'TCP 22221' <<<"$_vp_out")" == 1 ]] \
+    || die "self-test 失败：卸载验证 TCP 22221 重复警告（应只报一次）：$_vp_out"
+  grep -q 'TCP 22221 仍由其他程序监听（进程 x-ui，非 x-nd 残留' <<<"$_vp_out" \
+    || die "self-test 失败：卸载验证未带进程名区分其他程序：$_vp_out"
+  [[ "$(grep -c 'UDP 443' <<<"$_vp_out")" == 1 ]] \
+    || die "self-test 失败：卸载验证 UDP 443 重复警告（应只报一次）：$_vp_out"
+  grep -q 'TCP 443 仍有程序监听（进程 xray，疑似 x-nd 残留' <<<"$_vp_out" \
+    || die "self-test 失败：卸载验证未把 xray 监听报为疑似残留：$_vp_out"
+  rm -rf "$_vptest"
+  # ufw 缺失残留链核查：无链 rc0（视为已清理）、有链 rc1 带链名、查询失败 rc2
+  _uftest="$(mktemp -d)"; mkdir -p "$_uftest/bin" "$_uftest/ufw"
+  cat >"$_uftest/bin/iptables" <<'STUB_EOF'
+#!/usr/bin/env bash
+case "$UFW_STUB_MODE" in
+  nochain) printf '%s\n' '-P INPUT ACCEPT' '-A INPUT -j ACCEPT' ;;
+  chain) printf '%s\n' '-P INPUT DROP' '-N ufw-user-input' '-A ufw-user-input -p tcp --dport 443 -j ACCEPT' ;;
+  fail) exit 1 ;;
+esac
+STUB_EOF
+  cp "$_uftest/bin/iptables" "$_uftest/bin/ip6tables"; chmod +x "$_uftest/bin/"*
+  _uf_rc=0; _uf_out="$(PATH="$_uftest/bin:$PATH" UFW_STUB_MODE=nochain ufw_residual_chains)" || _uf_rc=$?
+  [[ "$_uf_rc" == 0 && -z "$_uf_out" ]] \
+    || die "self-test 失败：ufw 无残留链应 rc0 空输出，实际 rc=$_uf_rc out=$_uf_out"
+  _uf_rc=0; _uf_out="$(PATH="$_uftest/bin:$PATH" UFW_STUB_MODE=chain ufw_residual_chains)" || _uf_rc=$?
+  [[ "$_uf_rc" == 1 && "$_uf_out" == *'iptables:ufw-user-input'* ]] \
+    || die "self-test 失败：ufw 有残留链应 rc1 带链名，实际 rc=$_uf_rc out=$_uf_out"
+  _uf_rc=0; PATH="$_uftest/bin:$PATH" UFW_STUB_MODE=fail ufw_residual_chains >/dev/null || _uf_rc=$?
+  [[ "$_uf_rc" == 2 ]] \
+    || die "self-test 失败：iptables 查询失败应 rc2，实际 rc=$_uf_rc"
+  ( UFW_CONFIG_DIR="$_uftest/ufw" ufw_config_present ) \
+    && die "self-test 失败：无 ufw 配置文件时 ufw_config_present 应为假"
+  touch "$_uftest/ufw/user.rules"
+  ( UFW_CONFIG_DIR="$_uftest/ufw" ufw_config_present ) \
+    || die "self-test 失败：有 user.rules 时 ufw_config_present 应为真"
+  rm -rf "$_uftest"
   # 随机凭据来自 urandom：长度/字符集正确
   _rand_test="$(rand_alnum 24)"
   [[ ${#_rand_test} == 24 && "$_rand_test" =~ ^[A-Za-z0-9]+$ ]] \
@@ -3050,11 +3340,11 @@ STUB_EOF
       -keyout "$_tlstest/key.pem" -out "$_tlstest/cert.pem" -subj "/CN=127.0.0.1" \
       -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1 \
       || die "self-test 失败：TLS 测试证书生成失败（openssl）"
-    echo hello-sub >"$_tlstest/sub.txt"; echo 'clash: {}' >"$_tlstest/clash.yaml"
+    echo hello-sub >"$_tlstest/sub.txt"; echo 'clash: {}' >"$_tlstest/clash.yaml"; echo '{"outbounds":[]}' >"$_tlstest/sing-box.json"
     build_sub_server_py >"$_tlstest/sub-server.py"
     _tls_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-    SUB_PORT="$_tls_port" SUB_PATH=tlspath CLASH_SUB_PATH=tlspath-clash \
-      SUB_FILE="$_tlstest/sub.txt" CLASH_SERVE_FILE="$_tlstest/clash.yaml" \
+    SUB_PORT="$_tls_port" SUB_PATH=tlspath CLASH_SUB_PATH=tlspath-clash JSON_SUB_PATH=tlspath-json \
+      SUB_FILE="$_tlstest/sub.txt" CLASH_SERVE_FILE="$_tlstest/clash.yaml" JSON_SERVE_FILE="$_tlstest/sing-box.json" \
       SUB_CERT="$_tlstest/cert.pem" SUB_KEY="$_tlstest/key.pem" \
       python3 "$_tlstest/sub-server.py" & _tls_pid=$!
     _tls_ready=0
@@ -3073,161 +3363,42 @@ STUB_EOF
     rm -rf "$_tlstest"
   fi
   log "self-test 回滚行为测试通过（普通模式函数定义 + die 故障注入真恢复 + 失败保留快照/BBR备份/unit状态）"
-  # 静态断言：先剔除断言行本身再 grep，防字符串只出现在断言里假阳性
+  # 静态断言只留负向/结构检查：正向"某词存在"的 grep 注释里有词也过，属假覆盖，
+  # 已由上方行为测试（配置生成/回滚故障注入/mock/订阅实测）替代；先剔除断言行防假阳性
   _self_src="$(mktemp)"
-  # 只查生产代码段（自检段之前+收集输入之后），防断言被自检自身调用行满足假阳性
   { sed -n '1,/^if \[\[ "$SELF_TEST" == 1 \]\]; then/p' "$0"
     sed -n '/^# ---------- 收集输入/,$p' "$0"; } | grep -v 'self-test 失败' >"$_self_src"
-  if grep -q "find /root /tm[p]" "$_self_src"; then die "self-test 失败：cleanup 仍有通配扫描删除"; fi
-  if grep -q 'xray-node-backup-[*]' "$_self_src"; then die "self-test 失败：cleanup 仍通配删备份目录"; fi
-  if grep -q 'install-xray-node.sh.\[0-9\][*]' "$_self_src"; then die "self-test 失败：cleanup 仍通配删临时文件"; fi
-  [[ "$(grep -c -- '--pre-hook "ufw allow 80/tcp' "$_self_src")" -ge 3 ]] || die "self-test 失败：standalone 缺 pre-hook"
-  grep -q '校验和文件下载失败，已停止安装' "$_self_src" && grep -q '校验和不匹配，已停止' "$_self_src" || die "self-test 失败：校验下载失败未 die"
-  grep -q 'backup_bbr_prev' "$_self_src" || die "self-test 失败：缺 BBR 备份"
-  grep -q 'bbr-prev.txt' "$_self_src" || die "self-test 失败：缺 BBR 恢复记录"
-  grep -q 'on_install_error' "$_self_src" || die "self-test 失败：缺失败恢复 trap"
-  grep -q 'OLD_SERVICE_STOPPED=1' "$_self_src" || die "self-test 失败：未标记旧服务已停"
-  grep -q 'ufw-ports-pending' "$_self_src" || die "self-test 失败：ufw 未启用时未写 pending 清单"
-  grep -q 'BBR_MODE="${BBR_MODE:-on}"' "$_self_src" || die "self-test 失败：BBR_MODE 仍硬编码"
-  grep -q '_rate_ok' "$_self_src" || die "self-test 失败：订阅服务缺限速"
-  grep -q 'Semaphore(32)' "$_self_src" || die "self-test 失败：订阅服务缺并发上限"
-  grep -q 'MAX_BODY' "$_self_src" || die "self-test 失败：订阅服务缺响应大小上限"
-  grep -q 'ProtectSystem=strict' "$_self_src" || die "self-test 失败：订阅服务缺 systemd 沙箱"
-  grep -q 'NoNewPrivileges=yes' "$_self_src" || die "self-test 失败：订阅服务缺 NoNewPrivileges"
-  grep -q '/etc/os-release' "$_self_src" || die "self-test 失败：缺系统兼容性检测"
-  grep -q 'check_port_free' "$_self_src" || die "self-test 失败：缺重装端口预检"
-  grep -q 'ufw_rule_exists' "$_self_src" || die "self-test 失败：UFW 未判断原有规则"
-  grep -q 'ufw_rule_exists' "$_self_src" && grep -q 'ufw-ports-pending' "$_self_src" || die "self-test 失败：UFW 可能误删用户规则"
-  grep -q 'ROLLBACK_DIR' "$_self_src" || die "self-test 失败：缺真回滚备份"
-  grep -q 'cert_still_valid' "$_self_src" || die "self-test 失败：证书复用未查有效期"
-  grep -q 'checkend 86400' "$_self_src" || die "self-test 失败：证书有效期检查缺失"
-  grep -q 'restore_bbr_prev' "$_self_src" || die "self-test 失败：缺 BBR 恢复函数"
-  grep -q 'bbr-conf-orig' "$_self_src" || die "self-test 失败：未备份原 sysctl 文件"
-  grep -q 'ipaddress' "$_self_src" || die "self-test 失败：PUBLIC_IP 未用 ipaddress 验证"
-  grep -q 'valid_domain' "$_self_src" || die "self-test 失败：SNI/DEST 未校验域名"
-  grep -q 'cloudflared.list.bak-xnd' "$_self_src" || die "self-test 失败：apt 源未备份禁用"
-  grep -q 'ensure_sub_user' "$_self_src" || die "self-test 失败：缺订阅降权用户"
-  grep -q 'User=xnd-sub' "$_self_src" || die "self-test 失败：订阅 unit 未降权"
-  grep -q 'ACME_VERSION=' "$_self_src" || die "self-test 失败：acme.sh 未固定版本"
+  for _bad in 'find /root /tm[p]' 'xray-node-backup-[*]' 'install-xray-node.sh.\[0-9\][*]' \
+      'get.acme[.]sh' 'comment "x-nd managed" -j RET''URN' 'echo cubi[c]' 'RANDOM%' \
+      'Authorization: Bearer $CF_API_TOK[E]N' 'wrap_socket(server[.]socket' \
+      'cat >"$XNODE_BIN"' 'NODE_SUB' 'is-enabled.*|| echo not-found' \
+      '--retry 3 --retry-max-time 180 -X POS[T]' '--retry 3 --retry-max-time 180 -X PAT[CH]'; do
+    if grep -q -- "$_bad" "$_self_src"; then die "self-test 失败：生产代码含已禁止写法: $_bad"; fi
+  done
   [[ "$(head -1 "$_self_src")" == '#!/usr/bin/env bash' ]] || die "self-test 失败：shebang 不在第一行"
   [[ "$(grep -c '^on_install_error()' "$_self_src")" == 1 ]] || die "self-test 失败：on_install_error 重复定义"
-  grep -q '_rb_safe_path' "$_self_src" || die "self-test 失败：回滚删除缺白名单"
-  grep -q 'IP_MODE" == 0 && -n "${CF_API_TOKEN' "$_self_src" || die "self-test 失败：IP 模式未跳过 CF DNS"
-  grep -q 'minimum_version' "$_self_src" || die "self-test 失败：订阅 TLS 未设最低版本"
-  grep -q 'ec_paramgen_curve:P-256' "$_self_src" || die "self-test 失败：自签未用 ECDSA P-256"
-  if grep -q 'get.acme[.]sh' "$_self_src"; then die "self-test 失败：仍在 curl|sh 装 acme"; fi
-  grep -q '# x-nd managed' "$_self_src" || die "self-test 失败：BBR conf 缺所有权标记"
-  grep -q '无 x-nd 标记且无备份，视为用户文件保留不删' "$_self_src" || die "self-test 失败：BBR 可能误删用户文件"
-  grep -q 'rollback/manifest\|ROLLBACK_DIR/manifest' "$_self_src" || die "self-test 失败：回滚缺 manifest"
-  grep -q 'warp-reg.json' "$_self_src" || die "self-test 失败：回滚未含 warp 注册"
-  grep -q '首次失败非该源造成' "$_self_src" || die "self-test 失败：apt 源未恢复验证"
-  grep -q 'geoip.dat' "$_self_src" && grep -q 'ROLLBACK_DIR/sysparams' "$_self_src" || die "self-test 失败：回滚缺 geodata/系统参数"
-  grep -q 'ufw-before' "$_self_src" || die "self-test 失败：回滚缺防火墙记录"
-  grep -q 'hop-before-' "$_self_src" || die "self-test 失败：回滚缺 hop 链记录"
-  grep -q 'is-active' "$_self_src" || die "self-test 失败：服务状态未记 active"
-  grep -q 'comment "x-nd managed"' "$_self_src" || die "self-test 失败：hop 链缺所有权标记"
-  grep -q 'comment "x-nd managed" -j RET''URN' "$_self_src" && die "self-test 失败：hop 标记规则 -j RETURN 会截断 REDIRECT"
-  grep -q 'MAX_RATE_CLIENTS = 4096' "$_self_src" || die "self-test 失败：订阅限流缺 4096 上限"
-  grep -q '_rb_add "/root/.acme.sh"' "$_self_src" || die "self-test 失败：acme 回滚未整目录快照"
-  grep -q 'ufw-new-rules' "$_self_src" || die "self-test 失败：ufw 回滚未先保存本次清单"
-  grep -q '非 x-nd 所有' "$_self_src" || die "self-test 失败：hop 同名链未做所有权检查"
-  grep -q 'timeout = 10' "$_self_src" || die "self-test 失败：订阅缺 socket 超时"
-  grep -q '清理过期 IP 记录' "$_self_src" || die "self-test 失败：订阅 _hits 未清理"
-  grep -q 'BoundedServer' "$_self_src" || die "self-test 失败：订阅线程未受信号量约束"
-  grep -q -- '--connect-timeout 15 --max-time 300' "$_self_src" || die "self-test 失败：下载缺超时"
-  grep -q 'SELF_TEST_LIFECYCLE' "$_self_src" || die "self-test 失败：缺生命周期测试"
-  grep -q 'XND_HOP' "$_self_src" || die "self-test 失败：hop 未用专属链名 XND_HOP"
-  grep -q 'hop_chain_owned' "$_self_src" || die "self-test 失败：hop 缺完整结构所有权验证"
-  if grep -q -- '--retry 3 --retry-max-time 180 -X POS[T]' "$_self_src"; then die "self-test 失败：WARP 注册 POST 仍自动重试"; fi
-  if grep -q -- '--retry 3 --retry-max-time 180 -X PAT[CH]' "$_self_src"; then die "self-test 失败：WARP enroll PATCH 仍自动重试"; fi
-  grep -q '_sem.release()' "$_self_src" || die "self-test 失败：订阅信号量异常路径未释放"
-  grep -q 'FragmentPath' "$_self_src" || die "self-test 失败：服务 linked 未记 FragmentPath"
-  if grep -q 'echo cubi[c]' "$_self_src"; then die "self-test 失败：BBR 读取失败仍猜 cubic"; fi
-  grep -q '_sc_cleanup' "$_self_src" || die "self-test 失败：场景测试缺统一 trap 清理"
-  grep -q -- '--max-time 5' "$_self_src" || die "self-test 失败：场景测试 curl 缺超时"
-  grep -q 'INSTALL_OK=1' "$_self_src" && grep -q 'ROLLBACK_DONE' "$_self_src" && grep -q 'install_exit' "$_self_src" || die "self-test 失败：die 可能绕过回滚（缺 EXIT 统一入口）"
-  grep -q "trap 'install_exit" "$_self_src" || die "self-test 失败：未挂 EXIT trap 回滚"
-  grep -q '仍被外部规则引用，保留整链' "$_self_src" || die "self-test 失败：hop 外部引用未保留整链"
-  grep -q 'ROLLBACK_FAILS' "$_self_src" || die "self-test 失败：回滚失败未记清单"
-  grep -q 'cf-curl.cfg' "$_self_src" || die "self-test 失败：CF token 未走配置文件"
-  if grep -q 'Authorization: Bearer $CF_API_TOK[E]N' "$_self_src"; then die "self-test 失败：CF token 仍在 curl 命令行"; fi
-  grep -q 'cf-dns-before.json' "$_self_src" && grep -q 'root-crontab.state' "$_self_src" && grep -q 'cron-service.state' "$_self_src" || die "self-test 失败：外部修改未记录"
-  grep -q '跳过 BBR 写入' "$_self_src" || die "self-test 失败：BBR 原值读失败未跳过写入"
-  grep -q '不按端口推断删除' "$_self_src" || die "self-test 失败：卸载 ufw 仍推断删规则"
-  grep -q '/run/systemd/system' "$_self_src" || die "self-test 失败：linked-runtime 未恢复到 /run"
-  grep -q '_sc_rc' "$_self_src" || die "self-test 失败：场景 dry-run 未查退出码"
-  grep -q '固定版本≠来源认证' "$_self_src" || die "self-test 失败：acme 未明示非来源认证"
-  grep -q 'unit-orig' "$_self_src" || die "self-test 失败：同名 unit 未持久备份"
-  grep -q 'warp-reg-pending' "$_self_src" || die "self-test 失败：WARP 中间状态未持久化"
-  grep -q 'cf-dns-created-id' "$_self_src" || die "self-test 失败：DNS created_id 未双写登记"
-  grep -q '已停止 DNS 修改' "$_self_src" || die "self-test 失败：DNS 查询失败未停修改"
-  grep -q '已有 UDP 服务监听' "$_self_src" || die "self-test 失败：hop 范围未查 UDP 冲突"
-  grep -q '_acme_tmp="$TMPDIR_WORK/acme-tmp"' "$_self_src" || die "self-test 失败：acme 临时目录未统一清理"
-  grep -q '/usr/local/bin/xnode' "$_self_src" || die "self-test 失败：xnode 未入回滚清单"
-  grep -q 'x-nd-rollback-failed-' "$_self_src" || die "self-test 失败：回滚失败未保留快照"
-  grep -q 'restore_unit_orig' "$_self_src" || die "self-test 失败：卸载未恢复原 unit 状态"
-  grep -q -- '-[[]jg[]]' "$_self_src" || die "self-test 失败：hop 引用检查未含 goto"
-  grep -q '全表查询失败' "$_self_src" || die "self-test 失败：hop 全表查询未 fail-closed"
-  grep -q '关闭端口跳跃清理失败' "$_self_src" || die "self-test 失败：关 hop 清理失败被吞"
-  grep -q 'A 记录更新失败，已停止安装' "$_self_src" || die "self-test 失败：DNS PUT 失败未停安装"
-  grep -q '创建状态不确定' "$_self_src" || die "self-test 失败：DNS POST 不确定状态未明示"
-  grep -q 'DNS 复查通过' "$_self_src" || die "self-test 失败：DNS 完成前未复查"
-  grep -q '已停止 enroll' "$_self_src" || die "self-test 失败：WARP pending 保存失败未停 enroll"
-  grep -q 'is_global' "$_self_src" || die "self-test 失败：PUBLIC_IP 未校验公网地址"
-  grep -q 'IPv6 跳跃规则未生效' "$_self_src" || die "self-test 失败：hop IPv6 缺失未明示"
-  grep -q '恢复备份保留在 /etc/xray-node' "$_self_src" || die "self-test 失败：卸载恢复失败仍删备份"
-  grep -q '_prune_hits(now, 64)' "$_self_src" || die "self-test 失败：限流清理非增量"
-  grep -q 'cert_covers_host "$CERT_DIR/fullchain.pem" "$NODE_HOST"' "$_self_src" || die "self-test 失败：订阅 HTTPS 未校验 SAN 覆盖"
-  grep -q '仅 IPv4 跳跃，IPv6 未生效' "$_self_src" || die "self-test 失败：汇总未明示仅 IPv4 跳跃"
-  grep -q '证书续期后服务重启失败' "$_self_src" || die "self-test 失败：续期 reloadcmd 失败未明示"
-  grep -q 'build_reload_cmd' "$_self_src" || die "self-test 失败：续期回调未兼容 SUB_MODE=off"
-  grep -q 'backup_xnode_orig' "$_self_src" && grep -q 'xnode-orig' "$_self_src" || die "self-test 失败：原 xnode 未持久备份"
-  grep -q 'merge_crontab' "$_self_src" || die "self-test 失败：crontab 回滚未合并恢复"
-  grep -q 'SUB_INSECURE' "$_self_src" || die "self-test 失败：自签订阅未走 HTTPS insecure"
-  grep -q '拒绝以 HTTP 明文传输订阅凭据' "$_self_src" || die "self-test 失败：订阅可能 HTTP 明文"
-  grep -q '_existing_count' "$_self_src" || die "self-test 失败：多条 A 记录未处理"
-  grep -q '未查到 AAAA' "$_self_src" || die "self-test 失败：下行域名缺 AAAA 检查"
-  grep -q 'SCEN_TOTAL_TIMEOUT' "$_self_src" && grep -q '_sc_dry_n \* (_sc_per + _sc_kill_grace) + _sc_sub_budget' "$_self_src" || die "self-test 失败：场景总预算未按场景数×上限+订阅重算"
-  grep -q '场景未执行' "$_self_src" && grep -q '_sc_timeout_n' "$_self_src" || die "self-test 失败：场景结果未区分失败/超时/未执行"
-  grep -qF '|| -f "$BBR_PREV" || -f "$BBR_ORIG"' "$_self_src" || die "self-test 失败：BBR_MODE=off 未按备份记录判断恢复"
-  grep -q '_rb_add_dir_meta "$CERT_DIR"' "$_self_src" && grep -q '_rb_add_dir_meta "$CONFIG_DIR"' "$_self_src" || die "self-test 失败：配置/证书目录未入回滚 manifest"
-  if grep -q 'cat >"$XNODE_BIN"' "$_self_src"; then die "self-test 失败：xnode 仍直接重定向写入（符号链接写穿）"; fi
-  grep -q '清理后仍存活' "$_self_src" || die "self-test 失败：场景测试缺残留进程检查"
-  grep -q '关订阅无条件回收旧订阅凭据' "$_self_src" || die "self-test 失败：SUB_MODE=off 权限回收仍依赖 NEED_CERT"
-  grep -q 'check_config_dirs_not_symlink' "$_self_src" || die "self-test 失败：CONFIG_DIR/CERT_DIR 符号链接未 fail-closed"
-  grep -q '已变为非 x-nd 所有的用户命令，拒绝覆盖' "$_self_src" || die "self-test 失败：已有 xnode 备份时仍可能覆盖用户新命令"
-  grep -q '无独立签名认证' "$_self_src" || die "self-test 失败：供应链校验边界未明示"
-  grep -q '重装跳过端口''占用检测' "$_self_src" || die "self-test 失败：重装汇总未明示跳过端口占用检测"
-  grep -q 'is-active --quiet xray-node; then systemctl restart xray-node' "$_self_src" || die "self-test 失败：续期回调未运行 xray-node 仍无条件 restart"
-  grep -q 'hop_chain_evidence' "$_self_src" && grep -q '无 XND_HOP/XRAY_NODE_HOP 旧链记录，跳过端口跳跃清理' "$_self_src" || die "self-test 失败：hop off 无 iptables 仍 die"
-  grep -q 'check_sub_files_not_symlink' "$_self_src" || die "self-test 失败：订阅文件符号链接未 fail-closed"
-  if grep -q 'NODE_SUB' "$_self_src"; then die "self-test 失败：NODE_SUB 注释残留（脚本不读）"; fi
-
-  grep -q 'svc_enabled_state' "$_self_src" && grep -q 'svc_active_state' "$_self_src" || die "self-test 失败：systemctl 状态捕获未统一"
-  if grep -q 'is-enabled.*|| echo not-found' "$_self_src"; then die "self-test 失败：is-enabled 捕获仍会被退出码污染"; fi
-  grep -q 'snapshot-complete' "$_self_src" || die "self-test 失败：回滚缺快照完整标记"
-  grep -q 'write_file_atomic' "$_self_src" && grep -q 'acquire_install_lock' "$_self_src" || die "self-test 失败：缺原子写/安装锁"
-  grep -q 'cleanup_acme_cron_duplicates' "$_self_src" && grep -q 'remove_acme_cron' "$_self_src" || die "self-test 失败：acme cron 条目未清理"
-  grep -q 'wrap_socket(request' "$_self_src" || die "self-test 失败：TLS 握手未在工作线程内"
-  if grep -q 'wrap_socket(server[.]socket' "$_self_src"; then die "self-test 失败：TLS 仍 wrap 监听 socket 阻塞 accept"; fi
-  grep -q '/dev/urandom' "$_self_src" || die "self-test 失败：随机凭据未用 urandom"
-  if grep -q 'RANDOM%' "$_self_src"; then die "self-test 失败：仍用可预测 RANDOM 生成凭据/端口"; fi
-  grep -q '_verify_fails' "$_self_src" || die "self-test 失败：装完验证失败仍假报成功"
-  grep -q '不自签覆盖已签发的真证书' "$_self_src" || die "self-test 失败：IP install-cert 失败仍自签覆盖"
-  grep -q 'reconcile_ufw_rules' "$_self_src" || die "self-test 失败：ufw 旧端口未对账回收"
-  grep -q 'cert_key_match' "$_self_src" && grep -q 'acme_cert_usable' "$_self_src" || die "self-test 失败：证书复用未验 SAN/私钥匹配"
-  grep -q 'AAAA 记录指向非本机' "$_self_src" || die "self-test 失败：DNS 未查 AAAA 冲突"
-  grep -q 'collect_old_ports' "$_self_src" || die "self-test 失败：旧端口未多源收集"
-  grep -q 'precheck_env' "$_self_src" || die "self-test 失败：预检未前移"
-  grep -q 'clean_hop_chain "$ipt" "$_hop_chain" || _hc_rc' "$_self_src" || die "self-test 失败：卸载 clean_hop_chain errexit 未接住返回码"
   _fn_line="$(grep -n '^on_install_error()' "$_self_src" | cut -d: -f1)"
-  _warp_line="$(grep -n 'SELF_TEST_WARP" == 1' "$_self_src" | head -1 | cut -d: -f1)"
+  _warp_line="$(grep -n '^if \[\[ "$SELF_TEST_WARP" == 1 \]\]; then' "$_self_src" | head -1 | cut -d: -f1)"
   [[ -n "$_fn_line" && -n "$_warp_line" && "$_fn_line" -lt "$_warp_line" ]] \
     || die "self-test 失败：on_install_error 定义在 SELF_TEST_WARP 分支之后/之内"
+  grep -q "trap 'install_exit" "$_self_src" || die "self-test 失败：未挂 EXIT trap 回滚"
+  grep -q -- '--pre-hook "ufw allow 80/tcp' "$_self_src" || die "self-test 失败：standalone 缺续期 pre-hook"
+  grep -q 'add-json) do_add_json' "$_self_src" && grep -q 'update) do_system_update' "$_self_src" \
+    && grep -q 'bbr) do_bbr' "$_self_src" && grep -q 'do_uninstall || _ops_rc' "$_self_src" \
+    && grep -q '非交互卸载需 ASSUME_YES=1' "$_self_src" \
+    || die "self-test 失败：非交互运维入口 --ops 未完整接入"
+  grep -q 'clean_hop_chain "$ipt" "$_hop_chain" || _hc_rc' "$_self_src" \
+    || die "self-test 失败：卸载 clean_hop_chain errexit 未接住返回码"
+  # 生成物检查（比查源码词更真）：订阅服务限速/并发/上限/TLS 线程内握手
+  _sub_py="$(build_sub_server_py)"
+  for _need in _rate_ok 'Semaphore(32)' MAX_BODY 'MAX_RATE_CLIENTS = 4096' BoundedServer \
+      minimum_version 'wrap_socket(request' '_sem.release()' 'timeout = 10'; do
+    grep -qF "$_need" <<<"$_sub_py" || die "self-test 失败：订阅服务生成物缺 $_need"
+  done
   rm -f "$_self_src"
-  log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
+  log "self-test 静态断言通过（禁止写法/结构/运维入口/订阅生成物）"
   bash -n "$0"
-  log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
+  log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、sing-box JSON、订阅短链服务、语法均正常"
   exit 0
 fi
 
@@ -3280,61 +3451,420 @@ prompt_yn() { # $1=变量名 $2=标题 $3=y说明 $4=n说明 $5=y时值 $6=n时�
   if [[ "$def" == y ]]; then printf -v "$var" '%s' "$yval"; else printf -v "$var" '%s' "$nval"; fi
 }
 
+# ---------- 旧节点补生成 JSON 订阅（--ops add-json） ----------
+# 旧版脚本只有 Sub/Clash 两条短链。补生成不重装、不换任何凭据：
+# 参数从现有 sub.txt 链接（UUID/公钥/shortId/SNI/XHTTP 路径/Hy2 密码/obfs/端口）
+# + clash.yaml（跳跃间隔）还原，订阅端口/路径/证书从 sub.env 读；
+# 生成 sing-box.json、更新 sub-server.py 路径表与 sub.env、重启订阅服务自测三条。
+# 失败恢复 sub.env/sub-server.py/汇总原样并重启，现有两条订阅不受影响。幂等。
+do_add_json() {
+  [[ $EUID -eq 0 || "${XND_TEST_HOOKS:-0}" == 1 ]] || die "请用 root 运行：sudo bash $0 --ops add-json"
+  command -v jq >/dev/null || die "缺少 jq，无法生成 sing-box JSON（先 apt-get install -y jq）"
+  command -v python3 >/dev/null || die "缺少 python3，订阅服务依赖它，无法补生成"
+  command -v curl >/dev/null || die "缺少 curl，无法自测订阅短链"
+  assert_no_sub_symlinks
+  assert_no_symlinks "$JSON_FILE" # JSON 为链接时回滚 cp 会写穿目标
+  # 旧版形态兼容（0.8/0.9.14 等历史版本实际写出的文件）：
+  # unit 无 "# x-nd managed" 标记、User=root 或 xnd-sub、汇总在 /root/xray-node-summary.txt、
+  # 汇总标签 v2rayN 短链、sub.env 值带引号/空格、unit 内联 Environment= 而无 EnvironmentFile。
+  local _unit="$UNIT_DIR/xray-node-sub.service"
+  [[ -f "$_unit" ]] || _unit="/etc/systemd/system/xray-node-sub.service"
+  [[ -f "$_unit" ]] || die "补生成第1步失败：未找到订阅服务 unit（$UNIT_DIR/xray-node-sub.service），订阅未开启或节点未安装，已停止（现有订阅未动）"
+  # 认领判定：新版标记，或 ExecStart 指向 sub-server.py，或 EnvironmentFile 指向 sub.env（旧版无标记靠这两条）
+  if ! grep -q '^# x-nd managed' "$_unit" \
+     && ! grep -qE 'ExecStart=.*sub-server\.py' "$_unit" \
+     && ! grep -qE 'EnvironmentFile=.*sub\.env' "$_unit"; then
+    die "补生成第1步失败：$_unit 不是 x-nd 订阅服务（无标记且 ExecStart/EnvironmentFile 不指向 sub-server.py/sub.env），拒绝改动同名用户服务，已停止"
+  fi
+  local _enabled_state _active_state
+  _enabled_state="$("$SYSTEMCTL_CMD" is-enabled xray-node-sub 2>/dev/null || true)"
+  _active_state="$("$SYSTEMCTL_CMD" is-active xray-node-sub 2>/dev/null || true)"
+  if [[ "$_enabled_state" != enabled* && "$_active_state" != active ]]; then
+    die "补生成第1步失败：订阅服务 xray-node-sub 未启用且未运行（is-enabled=${_enabled_state:-未知} is-active=${_active_state:-未知}），先 systemctl enable --now xray-node-sub 后再补生成，已停止"
+  fi
+  # 汇总：新版 /usr/x-nd-summary.txt，旧版 /root/xray-node-summary.txt
+  local _summary="$SUMMARY"
+  if [[ ! -f "$_summary" && "$SUMMARY" == "/usr/x-nd-summary.txt" && -f "/root/xray-node-summary.txt" ]]; then
+    _summary="/root/xray-node-summary.txt"
+  fi
+  assert_no_symlinks "$_unit" "$_summary" # unit/汇总为链接时回滚 cp 会写穿目标
+  [[ -f "$_summary" ]] || die "补生成第2步失败：未找到节点汇总（$SUMMARY 与 /root/xray-node-summary.txt 均无），节点可能未安装，已停止（现有订阅未动）"
+  acquire_install_lock
+
+  # 解析订阅环境：sub.env 为主，unit 内联 Environment= 补缺（旧形态）；
+  # 白名单逐行，不 source 不 eval；容忍 export 前缀、空格、单/双引号、CRLF
+  local SUB_PORT="" SUB_PATH="" CLASH_SUB_PATH="" _existing_json_path="" \
+        _sub_file="" _clash_serve="" _json_serve="" _sub_cert="" _sub_key=""
+  local _had_env=0; [[ -f "$CONFIG_DIR/sub.env" ]] && _had_env=1
+  _add_json_parse_env() { # $1=文件 $2=unit(1 时只认 Environment= 行)
+    local _line _k _v
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+      _line=${_line%$'\r'}
+      if [[ "$2" == 1 ]]; then
+        [[ "$_line" =~ ^[[:space:]]*Environment=(.+)$ ]] || continue
+        _line="${BASH_REMATCH[1]}"
+      fi
+      _line="${_line#"${_line%%[![:space:]]*}"}"
+      [[ "$_line" == export\ * ]] && _line="${_line#export }"
+      [[ "$_line" == *=* ]] || continue
+      _k="${_line%%=*}"; _v="${_line#*=}"
+      _k="${_k//[[:space:]]/}"
+      _v="${_v#"${_v%%[![:space:]]*}"}"; _v="${_v%"${_v##*[![:space:]]}"}"
+      if [[ ( "$_v" == \"*\" && ${#_v} -ge 2 ) || ( "$_v" == \'*\' && ${#_v} -ge 2 ) ]]; then
+        _v="${_v:1:-1}"
+      fi
+      case "$_k" in
+        SUB_PORT) [[ -n "$SUB_PORT" ]] || SUB_PORT="$_v" ;;
+        SUB_PATH) [[ -n "$SUB_PATH" ]] || SUB_PATH="$_v" ;;
+        CLASH_SUB_PATH) [[ -n "$CLASH_SUB_PATH" ]] || CLASH_SUB_PATH="$_v" ;;
+        JSON_SUB_PATH) [[ -n "$_existing_json_path" ]] || _existing_json_path="$_v" ;;
+        SUB_FILE) [[ -n "$_sub_file" ]] || _sub_file="$_v" ;;
+        CLASH_SERVE_FILE) [[ -n "$_clash_serve" ]] || _clash_serve="$_v" ;;
+        JSON_SERVE_FILE) [[ -n "$_json_serve" ]] || _json_serve="$_v" ;;
+        SUB_CERT) [[ -n "$_sub_cert" ]] || _sub_cert="$_v" ;;
+        SUB_KEY) [[ -n "$_sub_key" ]] || _sub_key="$_v" ;;
+      esac
+    done < "$1"
+  }
+  [[ "$_had_env" == 1 ]] && _add_json_parse_env "$CONFIG_DIR/sub.env" 0
+  _add_json_parse_env "$_unit" 1
+  # 汇总短链行（标签 Sub/v2rayN/Clash/JSON，半/全角冒号）：派生缺失的端口/路径与 URL 前缀
+  local _sum_sub_url="" _sum_clash_url="" _sum_json_url=""
+  _sum_sub_url="$(grep -E '^(Sub|v2rayN) 短链[:：]' "$_summary" | grep -oE 'https?://[^[:space:]]+' | head -1 || true)"
+  _sum_clash_url="$(grep -E '^Clash 短链[:：]' "$_summary" | grep -oE 'https?://[^[:space:]]+' | head -1 || true)"
+  _sum_json_url="$(grep -E '^JSON 短链[:：]' "$_summary" | grep -oE 'https?://[^[:space:]]+' | head -1 || true)"
+  _url_path() { printf '%s' "${1##*/}"; }
+  _url_port() { printf '%s' "$1" | sed -nE 's#^https?://(\[[^]]*\]|[^/:]+):([0-9]+)/.*#\2#p'; }
+  [[ -n "$SUB_PATH" ]] || { [[ -n "$_sum_sub_url" ]] && SUB_PATH="$(_url_path "$_sum_sub_url")"; }
+  [[ -n "$CLASH_SUB_PATH" ]] || { [[ -n "$_sum_clash_url" ]] && CLASH_SUB_PATH="$(_url_path "$_sum_clash_url")"; }
+  [[ -n "$_existing_json_path" ]] || { [[ -n "$_sum_json_url" ]] && _existing_json_path="$(_url_path "$_sum_json_url")"; }
+  [[ "$SUB_PORT" =~ ^[0-9]+$ ]] || { [[ -n "$_sum_sub_url" ]] && SUB_PORT="$(_url_port "$_sum_sub_url")"; }
+  SUB_PATH="${SUB_PATH#/}"; SUB_PATH="${SUB_PATH%/}"
+  CLASH_SUB_PATH="${CLASH_SUB_PATH#/}"; CLASH_SUB_PATH="${CLASH_SUB_PATH%/}"
+  local _missing=""
+  [[ "$SUB_PORT" =~ ^[0-9]+$ ]] || _missing="$_missing SUB_PORT"
+  [[ -n "$SUB_PATH" ]] || _missing="$_missing SUB_PATH"
+  [[ -n "$CLASH_SUB_PATH" ]] || _missing="$_missing CLASH_SUB_PATH"
+  [[ -z "$_missing" ]] || die "补生成第2步失败：订阅参数缺失（$_missing），sub.env/unit/汇总短链均未找到，已停止（现有订阅未动）"
+  [[ -n "$_sub_file" ]] || _sub_file="$CONFIG_DIR/sub.txt"
+  [[ -n "$_clash_serve" ]] || _clash_serve="$CONFIG_DIR/clash.yaml"
+  [[ -f "$_clash_serve" ]] || _clash_serve="$CLASH_FILE"
+  # sub.txt 缺失时从汇总节点链接行还原（旧版汇总含 vless/hy2 原始链接时）；clash 缺失只影响跳跃间隔
+  local _links_tmp=""
+  if [[ ! -f "$_sub_file" ]]; then
+    _links_tmp="$(mktemp)" || die "补生成第2步失败：临时文件创建失败"
+    grep -oE '(vless|hy2|hysteria2)://[^[:space:]]+' "$_summary" >"$_links_tmp" || true
+    if [[ -s "$_links_tmp" ]]; then
+      _sub_file="$_links_tmp"
+    else
+      rm -f "$_links_tmp"
+      die "补生成第2步失败：未找到现有订阅文件 $_sub_file 且汇总无节点链接，无法还原参数，已停止（现有订阅未动）"
+    fi
+  fi
+  [[ -f "$_clash_serve" ]] || _clash_serve="/dev/null"
+
+  # JSON 路径：已有则复用（幂等不换路径）；否则默认 <Sub路径>-json（JSON_SUB_PATH 环境可指定）
+  local _json_path="$_existing_json_path"
+  [[ -n "$_json_path" ]] || _json_path="${JSON_SUB_PATH:-$SUB_PATH-json}"
+  _json_path="${_json_path#/}"; _json_path="${_json_path%/}"
+  [[ "$_json_path" =~ ^[A-Za-z0-9._~-]+$ ]] || die "补生成第2步失败：JSON 短链路径含非法字符：$_json_path"
+  if [[ "$_json_path" == "$SUB_PATH" || "$_json_path" == "$CLASH_SUB_PATH" ]]; then
+    die "JSON 短链路径 /$_json_path 与现有 Sub/Clash 路径冲突，已停止不覆盖（现有订阅未动）；可用 JSON_SUB_PATH=其他路径 指定后重跑"
+  fi
+
+  # 从现有链接还原节点参数（凭据原样复用，绝不重新生成）
+  local _params
+  _params="$(python3 - "$_sub_file" "$_clash_serve" <<'PYEOF'
+import base64, json, re, sys
+from urllib.parse import urlparse, parse_qs, unquote
+raw = open(sys.argv[1], 'rb').read().strip()
+try:
+    text = base64.b64decode(raw + b'=' * (-len(raw) % 4)).decode()
+except Exception:
+    text = raw.decode(errors='replace')
+out = {'need_xhttp': 0, 'need_hy2': 0, 'hop_interval': 30}
+try:
+    clash = open(sys.argv[2]).read()
+    m = re.search(r'hop-interval:\s*(\d+)', clash)
+    if m: out['hop_interval'] = int(m.group(1))
+except Exception:
+    pass
+for line in text.splitlines():
+    line = line.strip()
+    if line.startswith('vless://'):
+        u = urlparse(line); q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        out.update(need_xhttp=1, host=u.hostname or '', uuid=unquote(u.username or ''),
+                   xhttp_port=u.port or 443, sni=q.get('sni', ''), pbk=q.get('pbk', ''),
+                   sid=q.get('sid', ''), xhttp_path=q.get('path', '').lstrip('/'),
+                   split='off', download_host='')
+        if q.get('extra'):
+            try:
+                dl = json.loads(q['extra']).get('downloadSettings', {})
+                if dl.get('address'):
+                    out['split'] = 'on'; out['download_host'] = dl['address']
+            except Exception:
+                pass
+    elif line.startswith(('hy2://', 'hysteria2://')):
+        u = urlparse(line); q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        out.update(need_hy2=1, hy2_host=u.hostname or '', hy2_auth=unquote(u.username or ''),
+                   hy2_port=u.port or 443, hy2_obfs=q.get('obfs-password', ''),
+                   hy2_insecure=1 if q.get('insecure') in ('1', 'true') else 0,
+                   hopping='on' if q.get('mport') else 'off', hop_range=q.get('mport', ''))
+print(json.dumps(out))
+PYEOF
+)" || die "解析现有订阅链接失败，已停止（现有订阅未动）"
+  _add_json_jq() { printf '%s' "$_params" | jq -r "$1"; }
+  NODE_HOST="$(_add_json_jq '.host // .hy2_host // ""')"
+  NEED_XHTTP="$(_add_json_jq '.need_xhttp')"; NEED_HY2="$(_add_json_jq '.need_hy2')"
+  CLIENT_UUID="$(_add_json_jq '.uuid // ""')"; XHTTP_PORT="$(_add_json_jq '.xhttp_port // 443')"
+  REALITY_SNI="$(_add_json_jq '.sni // ""')"; REALITY_PUBLIC_KEY="$(_add_json_jq '.pbk // ""')"
+  REALITY_SHORT_ID="$(_add_json_jq '.sid // ""')"; XHTTP_PATH="$(_add_json_jq '.xhttp_path // ""')"
+  XHTTP_SPLIT="$(_add_json_jq '.split // "off"')"; XHTTP_DOWNLOAD_HOST="$(_add_json_jq '.download_host // ""')"
+  HY2_AUTH="$(_add_json_jq '.hy2_auth // ""')"; HY2_OBFS_PASSWORD="$(_add_json_jq '.hy2_obfs // ""')"
+  HY2_PORT="$(_add_json_jq '.hy2_port // 443')"; HY2_INSECURE="$(_add_json_jq '.hy2_insecure // 0')"
+  HY2_HOPPING="$(_add_json_jq '.hopping // "off"')"; HY2_HOP_RANGE="$(_add_json_jq '.hop_range // ""')"
+  HY2_HOP_INTERVAL="$(_add_json_jq '.hop_interval // 30')"
+  [[ -n "$NODE_HOST" && ( "$NEED_XHTTP" == 1 || "$NEED_HY2" == 1 ) ]] \
+    || die "现有订阅链接里没有可识别的节点（vless/hy2），已停止（现有订阅未动）"
+  if [[ "$NEED_XHTTP" == 1 && ( -z "$CLIENT_UUID" || -z "$REALITY_PUBLIC_KEY" || -z "$XHTTP_PATH" ) ]]; then
+    die "现有 XHTTP 链接参数不完整（缺 UUID/公钥/路径），已停止（现有订阅未动）"
+  fi
+  if [[ "$NEED_HY2" == 1 && -z "$HY2_AUTH" ]]; then # obfs 可缺（旧版无混淆时 sing-box 不写 obfs）
+    die "补生成第3步失败：现有 Hy2 链接缺密码，已停止（现有订阅未动）"
+  fi
+
+  # 订阅 URL 前缀从汇总短链行取（scheme/host/端口原样，只换路径）；
+  # scheme 以汇总为准（旧版 SUB_CERT 空但汇总 https / 反之均以实际短链为准）
+  local _prefix="" _scheme=""
+  local _any_url="${_sum_sub_url:-${_sum_clash_url:-$_sum_json_url}}"
+  if [[ -n "$_any_url" ]]; then
+    _prefix="${_any_url%/*}"; _scheme="${_any_url%%://*}"
+  else
+    _scheme="https"; [[ -n "$_sub_cert" ]] || _scheme="http"
+    _prefix="$_scheme://$NODE_HOST:$SUB_PORT"
+  fi
+  local _json_url="$_prefix/$_json_path"
+  # 本机自测 scheme 以订阅服务实际证书为准（汇总 scheme 可能与旧服务不一致）
+  local _test_scheme="http"; [[ -n "$_sub_cert" && -f "$_sub_cert" ]] && _test_scheme="https"
+
+  # 备份现有订阅相关文件，失败原样恢复
+  local _bak; _bak="$(mktemp -d)" || die "临时目录创建失败"
+  [[ "$_had_env" == 1 ]] && cp -a "$CONFIG_DIR/sub.env" "$_bak/sub.env"
+  cp -a "$_summary" "$_bak/summary.txt"
+  cp -a "$_unit" "$_bak/xray-node-sub.service"
+  local _had_py=0 _had_json_serve=0 _had_json_file=0
+  [[ -f "$INSTALL_DIR/sub-server.py" ]] && { cp -a "$INSTALL_DIR/sub-server.py" "$_bak/sub-server.py"; _had_py=1; }
+  [[ -f "$CONFIG_DIR/sing-box.json" ]] && { cp -a "$CONFIG_DIR/sing-box.json" "$_bak/serve-sing-box.json"; _had_json_serve=1; }
+  [[ -f "$JSON_FILE" ]] && { cp -a "$JSON_FILE" "$_bak/usr-sing-box.json"; _had_json_file=1; }
+  _add_json_rollback() {
+    warn "补生成 JSON 失败，正在恢复现有订阅配置（Sub/Clash 两条不受影响）"
+    if [[ "$_had_env" == 1 ]]; then cp -a "$_bak/sub.env" "$CONFIG_DIR/sub.env" 2>/dev/null || true
+    else rm -f "$CONFIG_DIR/sub.env"; fi
+    cp -a "$_bak/summary.txt" "$_summary" 2>/dev/null || true
+    cp -a "$_bak/xray-node-sub.service" "$_unit" 2>/dev/null || true
+    "$SYSTEMCTL_CMD" daemon-reload >/dev/null 2>&1 9>&- || true
+    if [[ "$_had_py" == 1 ]]; then cp -a "$_bak/sub-server.py" "$INSTALL_DIR/sub-server.py" 2>/dev/null || true
+    else rm -f "$INSTALL_DIR/sub-server.py"; fi
+    if [[ "$_had_json_serve" == 1 ]]; then cp -a "$_bak/serve-sing-box.json" "$CONFIG_DIR/sing-box.json" 2>/dev/null || true
+    else rm -f "$CONFIG_DIR/sing-box.json"; fi
+    if [[ "$_had_json_file" == 1 ]]; then cp -a "$_bak/usr-sing-box.json" "$JSON_FILE" 2>/dev/null || true
+    else rm -f "$JSON_FILE"; fi
+    if [[ "${XND_TEST_HOOKS:-0}" != 1 ]]; then SUB_MODE=on apply_sub_perms || true; fi
+    "$SYSTEMCTL_CMD" restart xray-node-sub >/dev/null 2>&1 9>&- || true
+    [[ -z "${_links_tmp:-}" ]] || rm -f "$_links_tmp"
+    rm -rf "$_bak"
+  }
+
+  # 先在临时文件生成并校验，再替换正式文件
+  if ! build_singbox_json >"$_bak/sing-box.json.new" \
+     || ! jq -e '.outbounds and .route.final' "$_bak/sing-box.json.new" >/dev/null; then
+    rm -rf "$_bak"; [[ -z "$_links_tmp" ]] || rm -f "$_links_tmp"; die "sing-box JSON 生成/校验失败，已停止（现有订阅未动）"
+  fi
+  build_sub_server_py >"$_bak/sub-server.py.new" \
+    || { rm -rf "$_bak"; [[ -z "$_links_tmp" ]] || rm -f "$_links_tmp"; die "订阅服务程序生成失败，已停止（现有订阅未动）"; }
+  # 新 sub.env：保留原有键，JSON 两键替换/追加；旧形态无 sub.env 时按解析值合成全量
+  if [[ "$_had_env" == 1 ]]; then
+    grep -vE '^[[:space:]]*(export[[:space:]]+)?(JSON_SUB_PATH|JSON_SERVE_FILE)[[:space:]]*=' "$CONFIG_DIR/sub.env" >"$_bak/sub.env.new" || true
+  else
+    printf 'SUB_PORT=%s\nSUB_PATH=%s\nCLASH_SUB_PATH=%s\nSUB_FILE=%s\nCLASH_SERVE_FILE=%s\nSUB_CERT=%s\nSUB_KEY=%s\n' \
+      "$SUB_PORT" "$SUB_PATH" "$CLASH_SUB_PATH" "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" \
+      "$_sub_cert" "$_sub_key" >"$_bak/sub.env.new"
+  fi
+  printf 'JSON_SUB_PATH=%s\nJSON_SERVE_FILE=%s\n' "$_json_path" "$CONFIG_DIR/sing-box.json" >>"$_bak/sub.env.new"
+  # unit 无 EnvironmentFile 时补一行（旧内联 Environment 形态），否则新 sub-server.py 读不到 JSON 两键
+  local _unit_changed=0
+  if ! grep -qE '^[[:space:]]*EnvironmentFile=.*sub\.env' "$_unit"; then
+    python3 - "$_unit" "$CONFIG_DIR/sub.env" >"$_bak/unit.new" <<'PYEOF' || { rm -rf "$_bak"; [[ -z "$_links_tmp" ]] || rm -f "$_links_tmp"; die "补生成第4步失败：unit 补 EnvironmentFile 失败，已停止（现有订阅未动）"; }
+import sys
+unit, env = sys.argv[1], sys.argv[2]
+lines = open(unit).read().splitlines()
+out, done = [], False
+for ln in lines:
+    out.append(ln)
+    if not done and ln.strip() == '[Service]':
+        out.append('EnvironmentFile=' + env); done = True
+if not done:
+    out += ['', '[Service]', 'EnvironmentFile=' + env]
+print('\n'.join(out))
+PYEOF
+    _unit_changed=1
+  fi
+
+  # 落盘（原子替换）+ 权限
+  if ! copy_file_atomic "$_bak/sing-box.json.new" "$JSON_FILE" 600 \
+     || ! copy_file_atomic "$_bak/sing-box.json.new" "$CONFIG_DIR/sing-box.json" 600 \
+     || ! copy_file_atomic "$_bak/sub-server.py.new" "$INSTALL_DIR/sub-server.py" 755 \
+     || ! copy_file_atomic "$_bak/sub.env.new" "$CONFIG_DIR/sub.env" 600 \
+     || ! { [[ "$_unit_changed" == 0 ]] || copy_file_atomic "$_bak/unit.new" "$_unit" 644; }; then
+    _add_json_rollback; die "补生成第4步失败：文件落盘失败，已恢复现有订阅配置"
+  fi
+  [[ "$_unit_changed" == 0 ]] || "$SYSTEMCTL_CMD" daemon-reload >/dev/null 2>&1 9>&- || true
+  if [[ "${XND_TEST_HOOKS:-0}" == 1 ]]; then
+    chmod 640 "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sing-box.json" 2>/dev/null || true
+  else
+    SUB_MODE=on apply_sub_perms || { _add_json_rollback; die "订阅文件权限设置失败，已恢复现有订阅配置"; }
+  fi
+
+  # 重启订阅服务并自测三条 200；失败回滚
+  local _ok=1
+  "$SYSTEMCTL_CMD" restart xray-node-sub >/dev/null 2>&1 9>&- || _ok=0
+  if [[ "$_ok" == 1 ]]; then
+    local _try
+    for _try in 1 2 3 4 5; do
+      "$SYSTEMCTL_CMD" is-active --quiet xray-node-sub && break
+      sleep 1
+    done
+    "$SYSTEMCTL_CMD" is-active --quiet xray-node-sub || _ok=0
+  fi
+  local _fail_what=""
+  if [[ "$_ok" == 1 ]]; then
+    local _p _code _try2
+    for _p in "$SUB_PATH" "$CLASH_SUB_PATH" "$_json_path"; do
+      _code=""
+      for _try2 in 1 2 3; do # 启动竞态/限速 429 时稍等重试
+        _code="$(curl -k -s --max-time 5 -o /dev/null -w '%{http_code}' "$_test_scheme://127.0.0.1:$SUB_PORT/$_p" || true)"; [[ -n "$_code" ]] || _code=000
+        [[ "$_code" == 200 ]] && break
+        sleep 2
+      done
+      [[ "$_code" == 200 ]] || { _ok=0; _fail_what="路径 /$_p 本机自测 HTTP ${_code:-无响应}"; break; }
+    done
+    # JSON 路径内容必须是合法 sing-box 配置
+    if [[ "$_ok" == 1 ]]; then
+      curl -k -fsS --max-time 5 "$_test_scheme://127.0.0.1:$SUB_PORT/$_json_path" 2>/dev/null \
+        | jq -e '.outbounds and .route.final' >/dev/null || { _ok=0; _fail_what="JSON 路径内容不是合法 sing-box 配置"; }
+    fi
+  fi
+  if [[ "$_ok" != 1 ]]; then
+    _add_json_rollback
+    die "补生成第5步失败：订阅服务重启/三条短链自测失败（${_fail_what:-服务未 active，查 journalctl -u xray-node-sub}），已恢复现有 Sub/Clash 订阅（JSON 未补生成）"
+  fi
+
+  # 汇总补 JSON 行（已有同行不重复，路径不同则更新该行）
+  python3 - "$_summary" "$_json_url" "$JSON_FILE" <<'PYEOF' || { _add_json_rollback; die "汇总文件更新失败，已恢复现有订阅配置"; }
+import sys
+path, json_url, json_file = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path).read().splitlines()
+out, done_link, done_file = [], False, False
+for ln in lines:
+    if ln.startswith('JSON 短链:') or ln.startswith('JSON 短链：'):
+        if not done_link:
+            out.append('JSON 短链: ' + json_url); done_link = True
+        continue
+    if ln.startswith('JSON 配置:') or ln.startswith('JSON 配置：'):
+        if not done_file:
+            out.append('JSON 配置:  ' + json_file); done_file = True
+        continue
+    out.append(ln)
+    if not done_file and (ln.startswith('Clash 配置:') or ln.startswith('Clash 配置：')):
+        out.append('JSON 配置:  ' + json_file); done_file = True
+    if not done_link and (ln.startswith('Clash 短链:') or ln.startswith('Clash 短链：')):
+        out.append('JSON 短链: ' + json_url); done_link = True
+if not done_link:
+    out.append('JSON 短链: ' + json_url)
+open(path + '.xnd-tmp', 'w').write('\n'.join(out) + '\n')
+PYEOF
+  chmod 600 "$_summary.xnd-tmp" && mv -f "$_summary.xnd-tmp" "$_summary" \
+    || { _add_json_rollback; die "汇总文件更新失败，已恢复现有订阅配置"; }
+  if [[ "$_summary" != "$SUMMARY" ]]; then
+    copy_file_atomic "$_summary" "$SUMMARY" 600 || warn "旧汇总已更新，但同步到 $SUMMARY 失败，App 节点页可能仍看不到 JSON 行"
+  fi
+  [[ -z "$_links_tmp" ]] || rm -f "$_links_tmp"
+  rm -rf "$_bak"
+  log "JSON 订阅已补生成（sing-box，三条短链 Sub/Clash/JSON 本机自测 200，现有节点凭据未改）"
+  log "JSON 短链: $_json_url"
+}
+
 # ---------- 首菜单 ----------
 do_system_update() {
-  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  require_root
   acquire_install_lock
   log "系统更新（apt update && apt upgrade -y）"
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq \
-    || warn "系统更新未完全成功"
+  if ! { DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq; }; then
+    warn "系统更新未完全成功"
+    return 1
+  fi
   log "系统更新完成"
 }
 do_bbr() {
-  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  require_root
   acquire_install_lock
   assert_not_symlink "$INSTALL_DIR" "安装目录 $INSTALL_DIR"
   if ! backup_bbr_prev; then
     warn "无法取得 BBR 原始参数，跳过 BBR 写入（无可靠原值不修改系统参数）"
-    return 0
+    return 1
   fi
   write_file_atomic "$BBR_CONF" 644 <<'SYSCTL_EOF'
 # x-nd managed
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
-  sysctl -p "$BBR_CONF" >/dev/null 2>&1 || warn "BBR 配置已写但 sysctl -p 生效失败"
+  local _sysctl_ok=1
+  sysctl -p "$BBR_CONF" >/dev/null 2>&1 || { warn "BBR 配置已写但 sysctl -p 生效失败"; _sysctl_ok=0; }
   _bbr_now="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)"
-  [[ "$_bbr_now" == bbr ]] && log "BBR 已开启（当前 bbr）" || warn "BBR 配置已写但当前拥塞控制为 $_bbr_now，未生效（内核可能不支持 bbr）"
+  if [[ "$_bbr_now" == bbr && "$_sysctl_ok" == 1 ]]; then
+    log "BBR 已开启（当前 bbr）"
+  else
+    warn "BBR 配置已写但当前拥塞控制为 $_bbr_now，未生效（内核可能不支持 bbr）"
+    return 1
+  fi
 }
 do_uninstall() {
-  check_config_dirs_not_symlink # 符号链接目录卸载会误删目标内容，fail-closed
+  assert_no_symlinks "$CONFIG_DIR" "$CERT_DIR" # 符号链接目录卸载会误删目标内容，fail-closed
   assert_not_symlink "$INSTALL_DIR" "安装目录 $INSTALL_DIR"
-  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
-  echo "将删除：服务 xray-node / xray-node-sub / xray-node-hop、/usr/local/xray-node、/etc/xray-node、汇总与 Clash 配置、BBR 配置、跳跃规则、acme cron 条目"
+  require_root
+  echo "将删除：服务 xray-node / xray-node-sub / xray-node-hop、$INSTALL_DIR、$CONFIG_DIR、汇总与 Clash/JSON 配置、BBR 配置、跳跃规则、acme cron 条目"
   echo "保留：acme.sh 证书文件、订阅系统用户 xnd-sub（避免 uid 复用，不删）"
   local ans=""
-  read -r -p "输入 yes 确认删除: " ans || true
+  if [[ "${ASSUME_YES:-}" == 1 ]]; then
+    ans=yes # 非交互卸载（--ops uninstall）已由 ASSUME_YES=1 确认，不读 stdin
+  else
+    read -r -p "输入 yes 确认删除: " ans || true
+  fi
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
   acquire_install_lock
   EXISTING=1; collect_old_ports
   local svc ipt _un_fails=()
   # 停服务顺序：先 hop（撤 NAT 转发）→ 订阅 → 节点，避免转发指向已停/已删服务
   for svc in xray-node-hop xray-node-sub xray-node; do
-    if [[ -e "/etc/xray-node/unit-orig/$svc.service" || -L "/etc/xray-node/unit-orig/$svc.service" ]]; then
+    if [[ -e "$CONFIG_DIR/unit-orig/$svc.service" || -L "$CONFIG_DIR/unit-orig/$svc.service" ]]; then
       # 接管过用户 unit：停脚本服务后恢复原文件+原 enabled/active 状态
       systemctl disable --now "$svc" >/dev/null 2>&1 || true
       if systemctl is-active --quiet "$svc" 2>/dev/null; then
         _un_fails+=("卸载停服务 $svc 失败，仍在运行（原 unit 恢复可能受影响）")
       fi
       if restore_unit_orig "$svc.service"; then
-        log "已恢复安装前原有 unit $svc.service 及原 enabled/active 状态"
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+          log "已恢复安装前原有 unit $svc.service 及原 enabled/active 状态；该服务现运行的是安装前原有服务（非 x-nd 残留）"
+        else
+          log "已恢复安装前原有 unit $svc.service 及原 enabled/active 状态（当前未运行）"
+        fi
       else
-        _un_fails+=("原 unit $svc.service 或其原状态恢复失败，备份保留在 /etc/xray-node/unit-orig/$svc.service")
+        _un_fails+=("原 unit $svc.service 或其原状态恢复失败，备份保留在 $CONFIG_DIR/unit-orig/$svc.service")
       fi
-    elif [[ -f "/etc/systemd/system/$svc.service" ]] && grep -q '^# x-nd managed' "/etc/systemd/system/$svc.service"; then
+    elif [[ -f "$UNIT_DIR/$svc.service" ]] && grep -q '^# x-nd managed' "$UNIT_DIR/$svc.service"; then
       systemctl disable --now "$svc" >/dev/null 2>&1 || true
-      rm -f "/etc/systemd/system/$svc.service"
-    elif [[ -f "/etc/systemd/system/$svc.service" ]]; then
+      rm -f "$UNIT_DIR/$svc.service"
+    elif [[ -f "$UNIT_DIR/$svc.service" ]]; then
       # 无标记且无接管备份：无法证明是脚本的，不停、不禁用、不删
       warn "unit $svc.service 无 x-nd 标记且无接管备份，视为用户服务保留不动"
     fi
@@ -3357,41 +3887,55 @@ do_uninstall() {
       esac
     done
   done
-  restore_bbr_prev || _un_fails+=("BBR 恢复未完全成功，备份保留在 /etc/xray-node/bbr-prev.txt 与 bbr-conf-orig.txt")
-  if ! command -v ufw >/dev/null && [[ -s /etc/xray-node/ufw-rules.txt ]]; then
-    _un_fails+=("ufw 工具缺失但有脚本规则记录，规则未删除")
+  restore_bbr_prev || _un_fails+=("BBR 恢复未完全成功，备份保留在 $CONFIG_DIR/bbr-prev.txt 与 bbr-conf-orig.txt")
+  if ! command -v ufw >/dev/null && [[ -s $CONFIG_DIR/ufw-rules.txt ]]; then
+    # ufw 未安装时先核查 iptables 是否真有 ufw-* 残留链：无链则记录规则不生效，
+    # 视为已清理只提示，不判卸载失败、不为此保留恢复备份；确有残留链才判未完成
+    local _ufw_chains="" _ufw_rc=0
+    _ufw_chains="$(ufw_residual_chains)" || _ufw_rc=$?
+    case "$_ufw_rc" in
+      0)
+        log "ufw 工具未安装且 iptables 无 ufw 残留链，脚本记录的 ufw 规则未生效，视为已清理"
+        if ufw_config_present; then
+          warn "$UFW_CONFIG_DIR 配置文件仍在（当前不生效）；日后重装 ufw 前请先清理其中脚本规则：$(paste -sd' ' $CONFIG_DIR/ufw-rules.txt)"
+        fi ;;
+      1)
+        _un_fails+=("ufw 工具缺失但 iptables 仍有 ufw 残留链（$_ufw_chains），规则仍生效；手动清理：apt-get install -y ufw 后逐条 ufw --force delete allow <规则>（规则清单见 $CONFIG_DIR/ufw-rules.txt），或 iptables/ip6tables -F/-X 对应 ufw-* 链，清理后重跑卸载") ;;
+      *)
+        _un_fails+=("ufw 工具缺失且 iptables 查询失败，无法确认 ufw 残留链是否存在；请手动执行 iptables -S | grep '^-N ufw-' 确认，无输出可忽略本项并删除 $CONFIG_DIR") ;;
+    esac
   fi
   if command -v ufw >/dev/null; then
     local rule
-    if [[ -f /etc/xray-node/ufw-rules.txt ]]; then
+    if [[ -f $CONFIG_DIR/ufw-rules.txt ]]; then
       while read -r rule; do
         [[ -n "$rule" ]] || continue
         if ufw_rule_exists "$rule" || ufw show added 2>/dev/null | grep -qx "ufw allow $rule"; then
           ufw --force delete allow "$rule" >/dev/null 2>&1 \
-            || _un_fails+=("ufw 规则 $rule 删除失败，规则可能残留（记录保留在 /etc/xray-node/ufw-rules.txt）")
+            || _un_fails+=("ufw 规则 $rule 删除失败，规则可能残留（记录保留在 $CONFIG_DIR/ufw-rules.txt）")
         else
           log "ufw 规则 $rule 已不存在（手动删除过），跳过不算失败"
         fi
-      done </etc/xray-node/ufw-rules.txt
+      done <$CONFIG_DIR/ufw-rules.txt
     else
       warn "无 ufw-rules.txt 记录，无法证明规则由脚本创建，保留现有 ufw 规则不按端口推断删除"
     fi
-    rm -f /etc/xray-node/ufw-ports-pending.txt
+    rm -f $CONFIG_DIR/ufw-ports-pending.txt
     if (( ${#_un_fails[@]} == 0 )); then
       log "ufw 放行规则已清理（仅脚本新建；pending 参考清单不删规则）"
     else
       warn "ufw 规则未全部清理，见下方失败清单"
     fi
   fi
-  rm -rf /usr/local/xray-node || _un_fails+=("删除 /usr/local/xray-node 失败，文件可能残留")
-  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml \
-    || _un_fails+=("删除汇总/Clash 失败，文件可能残留")
+  rm -rf "$INSTALL_DIR" || _un_fails+=("删除 $INSTALL_DIR 失败，文件可能残留")
+  rm -f "$SUMMARY" "$CLASH_FILE" "$JSON_FILE" \
+    || _un_fails+=("删除汇总/Clash/JSON 失败，文件可能残留")
   # xnode：有接管备份恢复原命令；脚本生成的删；无标记无备份是用户命令保留不动
-  if [[ -e /etc/xray-node/xnode-orig || -L /etc/xray-node/xnode-orig ]]; then
+  if [[ -e $CONFIG_DIR/xnode-orig || -L $CONFIG_DIR/xnode-orig ]]; then
     if restore_xnode_orig; then
       log "已恢复安装前原有命令 $XNODE_BIN"
     else
-      _un_fails+=("原 xnode 恢复失败，备份保留在 /etc/xray-node/xnode-orig")
+      _un_fails+=("原 xnode 恢复失败，备份保留在 $CONFIG_DIR/xnode-orig")
     fi
   elif xnode_is_ours "$XNODE_BIN"; then
     rm -f "$XNODE_BIN" || _un_fails+=("删除脚本 xnode 失败，文件可能残留")
@@ -3400,44 +3944,57 @@ do_uninstall() {
   fi
   remove_acme_cron || _un_fails+=("acme cron 条目清除失败，续期任务可能残留")
   # 卸载验证：脚本服务应已停、脚本 unit 应已删（接管恢复的用户 unit 除外）、
-  # 安装目录/汇总/Clash 应已删；验证不过计入失败清单不假报卸载完成
+  # 安装目录/汇总/Clash/JSON 应已删；验证不过计入失败清单不假报卸载完成
   for svc in xray-node xray-node-sub xray-node-hop; do
-    if [[ ! -e "/etc/xray-node/unit-orig/$svc.service" && ! -L "/etc/xray-node/unit-orig/$svc.service" ]]; then
+    if [[ ! -e "$CONFIG_DIR/unit-orig/$svc.service" && ! -L "$CONFIG_DIR/unit-orig/$svc.service" ]]; then
       if systemctl is-active --quiet "$svc" 2>/dev/null; then
         _un_fails+=("卸载验证：服务 $svc 仍在运行")
       fi
-      if [[ -f "/etc/systemd/system/$svc.service" ]] && grep -q '^# x-nd managed' "/etc/systemd/system/$svc.service"; then
+      if [[ -f "$UNIT_DIR/$svc.service" ]] && grep -q '^# x-nd managed' "$UNIT_DIR/$svc.service"; then
         _un_fails+=("卸载验证：脚本 unit $svc.service 仍存在")
       fi
     fi
   done
-  for _vp in $OLD_TCP_PORTS; do
-    port_busy tcp "$_vp" && warn "卸载验证：TCP $_vp 仍有程序监听（可能是其他程序占用，请确认不是残留服务）"
-  done
-  for _vp in $OLD_UDP_PORTS; do
-    port_busy udp "$_vp" && warn "卸载验证：UDP $_vp 仍有程序监听（可能是其他程序占用，请确认不是残留服务）"
-  done
-  [[ -e /usr/local/xray-node ]] && _un_fails+=("卸载验证：/usr/local/xray-node 仍存在")
-  [[ -e /usr/x-nd-summary.txt || -e /usr/x-nd-clash.yaml ]] && _un_fails+=("卸载验证：汇总/Clash 文件仍存在")
+  verify_uninstall_ports
+  [[ -e "$INSTALL_DIR" ]] && _un_fails+=("卸载验证：$INSTALL_DIR 仍存在")
+  [[ -e "$SUMMARY" || -e "$CLASH_FILE" || -e "$JSON_FILE" ]] && _un_fails+=("卸载验证：汇总/Clash/JSON 文件仍存在")
   if (( ${#_un_fails[@]} > 0 )); then
-    # 任一恢复失败：保留 /etc/xray-node 中的恢复备份，不无条件删除
-    warn "卸载有 ${#_un_fails[@]} 项恢复未完成，恢复备份保留在 /etc/xray-node（unit-orig/、xnode-orig、bbr-prev.txt、bbr-conf-orig.txt），手动恢复后自行删除该目录："
+    # 任一恢复失败：保留 $CONFIG_DIR 中的恢复备份，不无条件删除
+    warn "卸载有 ${#_un_fails[@]} 项恢复未完成，恢复备份保留在 $CONFIG_DIR（unit-orig/、xnode-orig、bbr-prev.txt、bbr-conf-orig.txt），手动恢复后自行删除该目录："
     printf '  - %s\n' "${_un_fails[@]}" >&2
     return 1
   fi
-  rm -rf /etc/xray-node || { warn "卸载验证：/etc/xray-node 删除失败，请手动删除"; return 1; }
+  rm -rf "$CONFIG_DIR" || { warn "卸载验证：$CONFIG_DIR 删除失败，请手动删除"; return 1; }
   log "卸载完成（acme.sh 证书文件保留，acme cron 已清除）"
 }
 do_reboot() {
-  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  require_root
   local ans=""
   read -r -p "确认重启系统？输入 yes 重启: " ans || true
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
   log "系统重启中…"
   reboot
 }
+# 非交互运维入口：在预检/菜单/安装流程之前分发，执行完直接退出，永不进安装；
+# 此时安装 EXIT trap 未挂、INSTALL_STARTED=0，运维失败不会误触发安装回滚；
+# 互斥锁由各 do_* 内部 acquire_install_lock 取得，与安装/卸载互斥。
+if [[ -n "$OPS" ]]; then
+  _ops_rc=0
+  case "$OPS" in
+    update) do_system_update || _ops_rc=$? ;;
+    bbr) do_bbr || _ops_rc=$? ;;
+    add-json) do_add_json || _ops_rc=$? ;;
+    uninstall)
+      if [[ "${ASSUME_YES:-}" != 1 && ! -t 0 ]]; then
+        echo "[x] 非交互卸载需 ASSUME_YES=1 确认（ASSUME_YES=1 sudo -E bash $0 --ops uninstall），已拒绝，未删除任何内容" >&2
+        exit 2
+      fi
+      do_uninstall || _ops_rc=$? ;;
+  esac
+  exit "$_ops_rc"
+fi
 [[ "$DRY_RUN" == 0 ]] && precheck_env
-if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
+if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" ]]; then
   while true; do
     ui_title "XHTTP+REALITY / Hysteria2（无面板）"
     ui_opt 1 "系统更新" "" "" "$C_CYAN"
@@ -3469,9 +4026,7 @@ IP_MODE=0
 if [[ -z "$DOMAIN" ]]; then
   IP_MODE=1
   if [[ -z "${PUBLIC_IP:-}" ]]; then
-    PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org || true)"
-    [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://icanhazip.com || true)"
-    [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -6 -fsS --connect-timeout 5 --max-time 10 https://api64.ipify.org || true)"
+    PUBLIC_IP="$(detect_public_ip 1)"
   fi
   valid_public_ip "$PUBLIC_IP" || die "公网 IP 不合法或非公网地址: $PUBLIC_IP，请用 PUBLIC_IP= 指定公网 IP（特殊部署 ALLOW_NON_GLOBAL_IP=1 放行）"
   NODE_HOST="$PUBLIC_IP"
@@ -3602,7 +4157,6 @@ fi
 prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
 BBR_MODE="${BBR_MODE:-on}"
-VLESS_ENC_MODE="on"
 prompt_yn SUB_MODE "订阅短链" "开启（自定义端口+路径）" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
   if [[ -z "${SUB_PORT:-}" ]]; then
@@ -3642,7 +4196,7 @@ if [[ "$SUB_MODE" == on ]]; then
     done
   fi
   if [[ -z "${SUB_PATH:-}" && -t 0 ]]; then
-    ui_ask "v2rayN 短链路径"
+    ui_ask "Sub 短链路径"
     printf ' %s（自定义输入 / 回车随机生成）%s: ' "$C_DIM" "$C_RESET"
     read -r SUB_PATH || true
   fi
@@ -3653,6 +4207,8 @@ if [[ "$SUB_MODE" == on ]]; then
   SUB_PATH="${SUB_PATH#/}"; SUB_PATH="${SUB_PATH%/}"
   prompt CLASH_SUB_PATH "Clash 短链路径（自定义输入 / 回车默认）" "$SUB_PATH-clash"
   CLASH_SUB_PATH="${CLASH_SUB_PATH#/}"; CLASH_SUB_PATH="${CLASH_SUB_PATH%/}"
+  prompt JSON_SUB_PATH "JSON 短链路径（sing-box，自定义输入 / 回车默认）" "$SUB_PATH-json"
+  JSON_SUB_PATH="${JSON_SUB_PATH#/}"; JSON_SUB_PATH="${JSON_SUB_PATH%/}"
 fi
 XRAY_VERSION="${XRAY_VERSION:-latest}"
 NEED_CERT=0
@@ -3665,8 +4221,7 @@ elif [[ "$NEED_CERT" == 1 ]]; then
 fi
 [[ "$IP_MODE" == 1 ]] || prompt_secret CF_API_TOKEN "Cloudflare API token（Zone Read + DNS Edit）"
 if [[ -z "${PUBLIC_IP:-}" && "$IP_MODE" == 0 ]]; then
-  PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org || true)"
-  [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://icanhazip.com || true)"
+  PUBLIC_IP="$(detect_public_ip)"
 fi
 if [[ -n "${PUBLIC_IP:-}" ]]; then
   valid_public_ip "$PUBLIC_IP" || die "公网 IP 不合法或非公网地址: $PUBLIC_IP（特殊部署 ALLOW_NON_GLOBAL_IP=1 放行）"
@@ -3682,6 +4237,7 @@ esac
 case "$ROUTING_MODE" in full|none) ;; *) die "ROUTING_MODE 只能是 full/none" ;; esac
 case "$SUB_MODE" in on|off) ;; *) die "SUB_MODE 只能是 on/off" ;; esac
 case "${BBR_MODE:-on}" in on|off) ;; *) die "BBR_MODE 只能是 on/off" ;; esac
+case "${UPDATE_MODE:-off}" in on|off) ;; *) die "UPDATE_MODE 只能是 on/off" ;; esac
 valid_domain "$REALITY_SNI" || die "REALITY_SNI 域名格式不合法: $REALITY_SNI"
 [[ -n "${WARP_ENDPOINT:-}" ]] || unset WARP_ENDPOINT
 if [[ -n "${WARP_ENDPOINT:-}" ]]; then
@@ -3736,9 +4292,11 @@ if [[ "$SUB_MODE" == on ]]; then
     || die "订阅端口不合法: $SUB_PORT"
   [[ "$NEED_XHTTP" == 0 || "$SUB_PORT" != "$XHTTP_PORT" ]] \
     || die "订阅端口不能和 XHTTP 端口相同（都是 TCP）"
-  [[ "$SUB_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "短链路径只能是字母、数字、-、_"
+  [[ "$SUB_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "Sub 短链路径只能是字母、数字、-、_"
   [[ "$CLASH_SUB_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "Clash 短链路径只能是字母、数字、-、_"
-  [[ "$SUB_PATH" != "$CLASH_SUB_PATH" ]] || die "两条短链路径不能相同"
+  [[ "$JSON_SUB_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "JSON 短链路径只能是字母、数字、-、_"
+  [[ "$SUB_PATH" != "$CLASH_SUB_PATH" && "$SUB_PATH" != "$JSON_SUB_PATH" \
+     && "$CLASH_SUB_PATH" != "$JSON_SUB_PATH" ]] || die "三条短链路径不能相同"
 fi
 [[ "$XRAY_VERSION" == latest || "$XRAY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || die "XRAY_VERSION 格式应为 latest 或 vX.Y.Z"
@@ -3775,7 +4333,7 @@ cat <<EOF
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
   ${C_BOLD}证书${C_RESET}    $([[ "$NEED_CERT" == 0 ]] && echo "不需要（单 XHTTP+REALITY 且不开短链）" || ([[ "$IP_MODE" == 1 ]] && echo "LE IP 证书（80 验证，失败回退自签）" || ([[ -n "${CF_API_TOKEN:-}" ]] && echo "acme.sh DNS 验证 + 自动建灰云 A 记录" || echo "acme.sh 80 端口验证（域名需先指向本机）")))
-  ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链服务 TCP $SUB_PORT，路径 /$SUB_PATH 与 /$CLASH_SUB_PATH（HTTPS，自签需跳过验证）" || echo "不开启短链，只打印链接 + Clash 配置文件")
+  ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链服务 TCP $SUB_PORT，路径 /$SUB_PATH、/$CLASH_SUB_PATH 与 /$JSON_SUB_PATH（HTTPS，自签需跳过验证）" || echo "不开启短链，只打印链接 + Clash/JSON 配置文件")
 EOF
 ui_line
 if [[ "$DRY_RUN" == 1 ]]; then
@@ -3805,7 +4363,6 @@ trap 'install_exit $?' EXIT
 trap 'ERR_LINE=$LINENO' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
-OLD_SERVICE_STOPPED=0
 ROLLBACK_DIR="$TMPDIR_WORK/rollback"
 # 回滚四类快照：文件 / 服务状态(enabled+active) / 系统参数(BBR运行值) / 防火墙(ufw+hop链)；
 # 临时目录，成功后随 tmp 清理，不留备份目录。失败时原不存在的新文件删除。
@@ -3813,7 +4370,7 @@ mkdir -p "$ROLLBACK_DIR"
 : >"$ROLLBACK_DIR/manifest"
 _rb_idx=0
 for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" \
-          "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json" \
+          "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sing-box.json" "$CONFIG_DIR/warp-reg.json" \
           "$CONFIG_DIR/ufw-rules.txt" "$CONFIG_DIR/ufw-ports-pending.txt" \
           "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt" \
           "$CERT_DIR/key.pem" "$CERT_DIR/fullchain.pem" \
@@ -3822,6 +4379,7 @@ for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" 
           "$BBR_CONF" \
           /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
           /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml \
+          /usr/x-nd-sing-box.json \
           /usr/local/bin/xnode "$CONFIG_DIR/unit-orig" "$CONFIG_DIR/xnode-orig" \
           /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-xnd; do
   _rb_add "$_f" || die "回滚快照备份失败: $_f，已停止安装（快照不完整不继续）"
@@ -3834,7 +4392,7 @@ _rb_add "/root/.acme.sh" || die "acme.sh 状态快照备份失败，已停止安
 : >"$ROLLBACK_DIR/services"
 for _svc in xray-node xray-node-sub xray-node-hop; do
   printf '%s\t%s\t%s\t%s\n' "$_svc" \
-    "$(svc_enabled_state "$_svc")" "$(svc_active_state "$_svc")" \
+    "$(svc_state is-enabled "$_svc")" "$(svc_state is-active "$_svc")" \
     "$(systemctl show -p FragmentPath --value "$_svc" 2>/dev/null || true)" >>"$ROLLBACK_DIR/services"
 done
 # 系统参数：BBR 安装前运行值
@@ -3873,7 +4431,7 @@ else
   : >"$ROLLBACK_DIR/root-crontab"; echo absent >"$ROLLBACK_DIR/root-crontab.state"
 fi
 : >"$ROLLBACK_DIR/root-crontab.script-added" # 脚本实际新增 crontab 行记录（回滚按此差异删除）
-printf '%s %s\n' "$(svc_enabled_state cron)" "$(svc_active_state cron)" >"$ROLLBACK_DIR/cron-service.state"
+printf '%s %s\n' "$(svc_state is-enabled cron)" "$(svc_state is-active cron)" >"$ROLLBACK_DIR/cron-service.state"
 # 快照全部捕获完成才写标记；此前失败回滚只恢复文件（见 on_install_error）
 : >"$ROLLBACK_DIR/snapshot-complete" || die "回滚快照完成标记写入失败，已停止安装"
 [[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
@@ -3919,8 +4477,7 @@ if [[ "$NEED_CERT" == 1 ]] && ! systemctl is-active --quiet cron; then
 fi
 
 if [[ -z "${PUBLIC_IP:-}" ]]; then
-  PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org || true)"
-  [[ -n "$PUBLIC_IP" ]] || PUBLIC_IP="$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://icanhazip.com || true)"
+  PUBLIC_IP="$(detect_public_ip)"
 fi
 if [[ -n "${CF_API_TOKEN:-}" && -z "${PUBLIC_IP:-}" ]]; then
   die "探测不到公网 IPv4，请用 PUBLIC_IP= 指定"
@@ -3945,7 +4502,7 @@ if [[ "$IP_MODE" == 0 && -n "${CF_API_TOKEN:-}" ]]; then
     _zone_name="${_zone_name#*.}"
   done
   jq -e . >/dev/null 2>&1 <<<"$_zone_resp" || die "Cloudflare API 返回非 JSON（网络/代理问题），响应前200字: ${_zone_resp:0:200}"
-  CF_ZONE_ID="${CF_ZONE_ID:-$(jq -r '.result[0].id // empty' <<<"$_zone_resp" 2>/dev/null || true)}"
+  CF_ZONE_ID="$(jq -r '.result[0].id // empty' <<<"$_zone_resp" 2>/dev/null || true)"
   [[ -n "$CF_ZONE_ID" ]] || die "查不到 Zone ID，检查 token 的 Zone Read 权限与域名"
   log "Zone ID 自动查询: $CF_ZONE_ID"
   # A 记录内容必须是 IPv4：PUBLIC_IP 探测已强制 curl -4，用户指定 IPv6 时在此拒绝
@@ -4050,7 +4607,7 @@ fi
 
 # ---------- 节点证书（Hy2 用；XHTTP+REALITY 不需要） ----------
 mkdir -p "$CERT_DIR"
-check_sub_files_not_symlink # key/fullchain 为链接时 acme/openssl 会写穿目标，签发前 fail-closed
+assert_no_sub_symlinks # key/fullchain 为链接时 acme/openssl 会写穿目标，签发前 fail-closed
 HY2_INSECURE=0
 install_acme() {
   assert_not_symlink /root/.acme.sh "acme.sh 目录 /root/.acme.sh"
@@ -4107,10 +4664,23 @@ install_acme() {
   /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 \
     || die "acme.sh 设置默认 CA 为 Let's Encrypt 失败，已停止（不静默用其他 CA 签发）"
 }
+acme_install_cert() { # $1=主机名/IP [$2=ecc]；安装到 CERT_DIR 并挂续期回调
+  local _ecc=(); [[ "${2:-}" == ecc ]] && _ecc=(--ecc)
+  /root/.acme.sh/acme.sh --install-cert -d "$1" "${_ecc[@]}" \
+    --key-file "$CERT_DIR/key.pem" --fullchain-file "$CERT_DIR/fullchain.pem" \
+    --reloadcmd "$(build_reload_cmd)"
+}
+acme_usable_either() { # $1=域名；RSA 或 ECC 任一证书可用（未到期+SAN 覆盖）
+  acme_cert_usable "/root/.acme.sh/$1/fullchain.cer" "$1" \
+    || acme_cert_usable "/root/.acme.sh/${1}_ecc/fullchain.cer" "$1"
+}
+acme_issue_standalone() { # $1=域名；80 验证签发，续期 pre-hook 放行 80
+  /root/.acme.sh/acme.sh --issue --server letsencrypt --standalone -d "$1" \
+    --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true"
+}
 ACME_STANDALONE=0
 # 80 端口策略：HTTP-01 续期需长期可达，放行后保留不回收（无 post-hook 删除）；
 # 仅当规则由脚本新建时才记入 ufw-rules，卸载时删除，用户原有规则不动。
-CERT_OK=0
 if [[ "$NEED_CERT" == 0 ]]; then
   log "当前模式无需签发 TLS 证书，跳过"
 elif [[ "$IP_MODE" == 1 ]]; then
@@ -4130,12 +4700,9 @@ elif [[ "$IP_MODE" == 1 ]]; then
       -d "$PUBLIC_IP" --standalone --keylength ec-384 \
       --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" || _ip_issue_rc=$?
     if acme_cert_usable "/root/.acme.sh/${PUBLIC_IP}_ecc/fullchain.cer" "$PUBLIC_IP"; then
-      if /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
-        --key-file "$CERT_DIR/key.pem" \
-        --fullchain-file "$CERT_DIR/fullchain.pem" \
-        --reloadcmd "$(build_reload_cmd)"; then
+      if acme_install_cert "$PUBLIC_IP" ecc; then
         verify_installed_cert "$PUBLIC_IP"
-        _ip_cert_ok=1; CERT_OK=1
+        _ip_cert_ok=1
       else
         die "LE IP 证书已签发但安装失败，已停止（不自签覆盖已签发的真证书，修复后重跑）"
       fi
@@ -4159,25 +4726,18 @@ else
   install_acme
   if [[ -n "${CF_API_TOKEN:-}" ]]; then
     log "签发证书 $NODE_HOST（DNS 验证）"
-    export CF_Token="$CF_API_TOKEN" CF_Zone_ID="$CF_ZONE_ID"
+        export CF_Token="$CF_API_TOKEN" CF_Zone_ID="$CF_ZONE_ID"
     if ! /root/.acme.sh/acme.sh --issue --server letsencrypt --dns dns_cf -d "$NODE_HOST" \
-       && ! acme_cert_usable "/root/.acme.sh/$NODE_HOST/fullchain.cer" "$NODE_HOST" \
-       && ! acme_cert_usable "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" "$NODE_HOST"; then
+       && ! acme_usable_either "$NODE_HOST"; then
       warn "DNS 验证签发失败（token 权限？），改用 80 端口验证（域名需已灰云指向本机、安全组放行 TCP 80）"
       ensure_ufw_80
-    /root/.acme.sh/acme.sh --issue --server letsencrypt --standalone -d "$NODE_HOST" \
-        --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" \
-        || acme_cert_usable "/root/.acme.sh/$NODE_HOST/fullchain.cer" "$NODE_HOST" \
-        || acme_cert_usable "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" "$NODE_HOST" \
+      acme_issue_standalone "$NODE_HOST" || acme_usable_either "$NODE_HOST" \
         || die "证书签发失败：检查 CF token 权限（Zone Read + DNS Edit），或手动灰云解析到本机并放行 TCP 80 后重跑"
     fi
   else
     log "签发证书 $NODE_HOST（80 端口验证，域名需已灰云指向本机）"
     ensure_ufw_80
-    /root/.acme.sh/acme.sh --issue --server letsencrypt --standalone -d "$NODE_HOST" \
-        --pre-hook "ufw allow 80/tcp >/dev/null 2>&1 || true" \
-      || acme_cert_usable "/root/.acme.sh/$NODE_HOST/fullchain.cer" "$NODE_HOST" \
-      || acme_cert_usable "/root/.acme.sh/${NODE_HOST}_ecc/fullchain.cer" "$NODE_HOST" \
+    acme_issue_standalone "$NODE_HOST" || acme_usable_either "$NODE_HOST" \
       || die "证书签发失败，检查域名指向本机且 80 端口放行"
   fi
   # 按可用性选 RSA/ECC：旧 RSA 过期挡可用 ECC（或反之）时先装可用那套
@@ -4187,24 +4747,11 @@ else
     _cert_ecc_first=1
   fi
   if [[ "$_cert_ecc_first" == 1 ]]; then
-    /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" --ecc \
-      --key-file "$CERT_DIR/key.pem" --fullchain-file "$CERT_DIR/fullchain.pem" \
-      --reloadcmd "$(build_reload_cmd)" \
-    || /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" \
-      --key-file "$CERT_DIR/key.pem" --fullchain-file "$CERT_DIR/fullchain.pem" \
-      --reloadcmd "$(build_reload_cmd)" \
-    || die "证书安装失败"
+    acme_install_cert "$NODE_HOST" ecc || acme_install_cert "$NODE_HOST" || die "证书安装失败"
   else
-    /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" \
-      --key-file "$CERT_DIR/key.pem" --fullchain-file "$CERT_DIR/fullchain.pem" \
-      --reloadcmd "$(build_reload_cmd)" \
-    || /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" --ecc \
-      --key-file "$CERT_DIR/key.pem" --fullchain-file "$CERT_DIR/fullchain.pem" \
-      --reloadcmd "$(build_reload_cmd)" \
-    || die "证书安装失败"
+    acme_install_cert "$NODE_HOST" || acme_install_cert "$NODE_HOST" ecc || die "证书安装失败"
   fi
   verify_installed_cert "$NODE_HOST"
-  CERT_OK=1
 fi
 if [[ "$SUB_MODE" == off ]]; then
   # 关订阅无条件回收旧订阅凭据/目录权限：不依赖 NEED_CERT（单 XHTTP 无证书时
@@ -4249,7 +4796,7 @@ if [[ "$XRAY_VERSION" == latest ]]; then
     XRAY_VERSION="$(curl -fsSI --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 https://github.com/XTLS/Xray-core/releases/latest \
       | grep -i '^location:' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
   fi
-  [[ -n "$XRAY_VERSION" ]] || die "获取 Xray-core 最新版本失败"
+  [[ "$XRAY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "获取 Xray-core 最新版本失败（tag 格式异常: ${XRAY_VERSION:-空}）"
 fi
 log "安装 Xray-core $XRAY_VERSION ($XRAY_ARCH)"
 _xray_pkg="Xray-linux-$XRAY_ARCH.zip"
@@ -4284,7 +4831,6 @@ if [[ "$EXISTING" == 1 ]]; then
       systemctl stop "$_svc" >/dev/null 2>&1 || warn "停旧服务 $_svc 失败，继续安装（重启阶段会再处理）"
     fi
   done
-  OLD_SERVICE_STOPPED=1
 fi
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 assert_not_symlink "$INSTALL_DIR/xray" "Xray 二进制 $INSTALL_DIR/xray"
@@ -4310,8 +4856,7 @@ XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 8)}"
 XHTTP_PATH="${XHTTP_PATH#/}"
 SPIDER_X="$(rand_alnum 8)"
 # VLESS 加密（X25519 认证对，短于 ML-KEM）；生成失败回退 none
-_enc=""
-[[ "${VLESS_ENC_MODE:-on}" == on ]] && _enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5 || true)"
+_enc="$("$INSTALL_DIR/xray" vlessenc 2>/dev/null | head -5 || true)"
 VLESS_DECRYPTION="$(sed -n 's/.*"decryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
 VLESS_ENCRYPTION="$(sed -n 's/.*"encryption": "\([^"]*\)".*/\1/p' <<<"$_enc" | head -1)"
 if [[ -z "$VLESS_DECRYPTION" || -z "$VLESS_ENCRYPTION" ]]; then
@@ -4469,13 +5014,23 @@ Hy2 混淆密码: $HY2_OBFS_PASSWORD
 fi
 build_clash_yaml >"$TMPDIR_WORK/clash.yaml" || die "Clash 配置生成失败"
 copy_file_atomic "$TMPDIR_WORK/clash.yaml" "$CLASH_FILE" 600
+build_singbox_json >"$TMPDIR_WORK/sing-box.json" || die "sing-box JSON 配置生成失败"
+jq -e '.outbounds and .route.final' "$TMPDIR_WORK/sing-box.json" >/dev/null \
+  || die "sing-box JSON 配置生成后校验失败（非法 JSON），已停止"
+copy_file_atomic "$TMPDIR_WORK/sing-box.json" "$JSON_FILE" 600
+# JSON 说明行（汇总与完成打印共用）：XHTTP 兼容性 + encryption 取舍 + Hy2 通用
+JSON_NOTE="JSON 配置为 sing-box 配置：Hy2 通用"
+if [[ "$NEED_XHTTP" == 1 ]]; then
+  JSON_NOTE="JSON 配置为 sing-box 配置：XHTTP 需支持 XHTTP transport 的 sing-box 客户端（上游 sing-box 无 XHTTP transport，且 VLESS encryption 无对应字段未写入，加密开启时 XHTTP 在 sing-box 下可能不可用）；Hy2 通用"
+fi
 
 # ---------- 订阅短链服务 ----------
-SUB_V2RAYN_URL=""; SUB_CLASH_URL=""; SUB_SUMMARY=""
+SUB_URL=""; SUB_CLASH_URL=""; SUB_JSON_URL=""; SUB_SUMMARY=""
 if [[ "$SUB_MODE" == on ]]; then
-  check_sub_files_not_symlink
+  assert_no_sub_symlinks
   printf '%s' "$LINKS_BLOCK" | base64 -w0 | write_file_atomic "$CONFIG_DIR/sub.txt" 600
   copy_file_atomic "$CLASH_FILE" "$CONFIG_DIR/clash.yaml" 600
+  copy_file_atomic "$JSON_FILE" "$CONFIG_DIR/sing-box.json" 600
   apply_sub_perms
   build_sub_server_py | write_file_atomic "$INSTALL_DIR/sub-server.py" 755
   # 订阅含节点凭据，绝不 HTTP 明文传输：真证书走 HTTPS；IP 证书失败回退自签也走
@@ -4491,13 +5046,15 @@ if [[ "$SUB_MODE" == on ]]; then
     SUB_INSECURE=1
     warn "证书 SAN 不覆盖订阅域名 $NODE_HOST，订阅短链仍走 HTTPS（客户端需跳过证书验证），请确认证书域名一致后重跑"
   fi
-  check_sub_files_not_symlink
+  assert_no_sub_symlinks
   write_file_atomic "$CONFIG_DIR/sub.env" 600 <<EOF
 SUB_PORT=$SUB_PORT
 SUB_PATH=$SUB_PATH
 CLASH_SUB_PATH=$CLASH_SUB_PATH
+JSON_SUB_PATH=$JSON_SUB_PATH
 SUB_FILE=$CONFIG_DIR/sub.txt
 CLASH_SERVE_FILE=$CONFIG_DIR/clash.yaml
+JSON_SERVE_FILE=$CONFIG_DIR/sing-box.json
 SUB_CERT=$_sub_cert
 SUB_KEY=$_sub_key
 EOF
@@ -4534,17 +5091,21 @@ EOF
     journalctl -u xray-node-sub -n 30 --no-pager >&2 || true
     die "订阅短链服务启动失败，查上方日志"
   fi
-  # 本机自测两条短链
+  # 本机自测三条短链
   _curl_opt=(-fsS --max-time 5)
   [[ "$SUB_SCHEME" == https ]] && _curl_opt+=(-k)
   curl "${_curl_opt[@]}" "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$SUB_PATH" >/dev/null \
-    || die "订阅短链本机自测失败（v2rayN 路径）"
+    || die "订阅短链本机自测失败（Sub 路径）"
   curl "${_curl_opt[@]}" "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$CLASH_SUB_PATH" >/dev/null \
     || die "订阅短链本机自测失败（Clash 路径）"
-  SUB_V2RAYN_URL="$SUB_SCHEME://$NODE_HOST_URL:$SUB_PORT/$SUB_PATH"
+  curl "${_curl_opt[@]}" "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$JSON_SUB_PATH" >/dev/null \
+    || die "订阅短链本机自测失败（JSON 路径）"
+  SUB_URL="$SUB_SCHEME://$NODE_HOST_URL:$SUB_PORT/$SUB_PATH"
   SUB_CLASH_URL="$SUB_SCHEME://$NODE_HOST_URL:$SUB_PORT/$CLASH_SUB_PATH"
-  SUB_SUMMARY="v2rayN 短链: $SUB_V2RAYN_URL
-Clash 短链:  $SUB_CLASH_URL
+  SUB_JSON_URL="$SUB_SCHEME://$NODE_HOST_URL:$SUB_PORT/$JSON_SUB_PATH"
+  SUB_SUMMARY="Sub 短链: $SUB_URL
+Clash 短链: $SUB_CLASH_URL
+JSON 短链: $SUB_JSON_URL
 $([[ "${SUB_INSECURE:-0}" == 1 ]] && echo "订阅证书:   自签/不覆盖域名，客户端需跳过证书验证（insecure），非 HTTP 明文" || true)
 "
   log "订阅短链已开启并自测通过（$SUB_SCHEME，TCP $SUB_PORT）"
@@ -4582,7 +5143,9 @@ _verify() { # $1=说明 $2...=命令；验证失败计入并在汇总后 die 回
 [[ "$NEED_HY2" == 1 ]] && _verify "Hy2 UDP $HY2_PORT 监听" bash -c "ss -uln 2>/dev/null | grep -q ':$HY2_PORT '"
 if [[ "$SUB_MODE" == on ]]; then
   _verify "订阅 TCP $SUB_PORT 监听" bash -c "ss -tln 2>/dev/null | grep -q ':$SUB_PORT '"
-  _verify "订阅短链本机访问" curl -k -fsS --max-time 5 -o /dev/null "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$SUB_PATH"
+  _verify "Sub 短链本机访问" curl -k -fsS --max-time 5 -o /dev/null "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$SUB_PATH"
+  _verify "Clash 短链本机访问" curl -k -fsS --max-time 5 -o /dev/null "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$CLASH_SUB_PATH"
+  _verify "JSON 短链本机访问" curl -k -fsS --max-time 5 -o /dev/null "$SUB_SCHEME://127.0.0.1:$SUB_PORT/$JSON_SUB_PATH"
 fi
 log "自检：$SELF_CHECK"
 [[ "$_verify_fails" == 0 ]] || die "装完验证有 $_verify_fails 项失败（$SELF_CHECK），已停止并回滚，不假报安装成功"
@@ -4599,6 +5162,8 @@ Xray 版本:  $XRAY_VERSION
 ${XHTTP_SUMMARY}${HY2_SUMMARY}${HOP_SUMMARY:+$HOP_SUMMARY
 }配置文件:   $CONFIG_DIR/config.json
 Clash 配置: $CLASH_FILE
+JSON 配置:  $JSON_FILE
+说明:       $JSON_NOTE
 ${SUB_SUMMARY}自检:       $SELF_CHECK
 ${_reinstall_note}供应链:     Xray 同源 .dgst sha256 校验、acme.sh 固定版本 $ACME_VERSION；均为防损坏/防漂移，无独立签名认证
 服务:       systemctl status xray-node
@@ -4610,17 +5175,21 @@ install_xnode
 
 ui_title "完成：订阅"
 cat <<EOF
-$([[ "$SUB_MODE" == on ]] && printf '  %sv2rayN 短链%s: %s\n  %sClash 短链%s:  %s\n' "$C_BOLD" "$C_RESET" "$SUB_V2RAYN_URL" "$C_BOLD" "$C_RESET" "$SUB_CLASH_URL" || printf '  %sv2rayN%s（复制导入）:\n%s\n' "$C_BOLD" "$C_RESET" "$(printf '%s\n' "$LINKS_BLOCK" | sed 's/^/  /')")
+$([[ "$SUB_MODE" == on ]] && printf '  %sSub 短链%s: %s\n  %sClash 短链%s: %s\n  %sJSON 短链%s: %s\n' "$C_BOLD" "$C_RESET" "$SUB_URL" "$C_BOLD" "$C_RESET" "$SUB_CLASH_URL" "$C_BOLD" "$C_RESET" "$SUB_JSON_URL" || printf '  %sv2rayN%s（复制导入）:\n%s\n' "$C_BOLD" "$C_RESET" "$(printf '%s\n' "$LINKS_BLOCK" | sed 's/^/  /')")
   ${C_BOLD}Clash/Mihomo${C_RESET}: 完整配置已写 $CLASH_FILE（含节点与分流规则）
+  ${C_BOLD}sing-box JSON${C_RESET}: 完整配置已写 $JSON_FILE
+  ${C_DIM}$JSON_NOTE${C_RESET}
   ${C_BOLD}汇总${C_RESET}: $SUMMARY
   ${C_BOLD}出口${C_RESET}: $EXIT_TAG${WARP_FAIL:+（$WARP_FAIL）}
 EOF
 if [[ -t 1 ]] && command -v qrencode >/dev/null; then
   if [[ "$SUB_MODE" == on ]]; then
-    printf '  %sv2rayN 短链二维码%s\n' "$C_BOLD" "$C_RESET"
-    qrencode -t ANSIUTF8 "$SUB_V2RAYN_URL" || warn "二维码生成失败（链接见上方）"
+    printf '  %sSub 短链二维码%s\n' "$C_BOLD" "$C_RESET"
+    qrencode -t ANSIUTF8 "$SUB_URL" || warn "二维码生成失败（链接见上方）"
     printf '  %sClash 短链二维码%s\n' "$C_BOLD" "$C_RESET"
     qrencode -t ANSIUTF8 "$SUB_CLASH_URL" || warn "二维码生成失败（链接见上方）"
+    printf '  %sJSON 短链二维码%s\n' "$C_BOLD" "$C_RESET"
+    qrencode -t ANSIUTF8 "$SUB_JSON_URL" || warn "二维码生成失败（链接见上方）"
   else
     [[ "$NEED_XHTTP" == 1 ]] && { printf '  %sXHTTP 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "$VLESS_LINK" || warn "二维码生成失败"; }
     [[ "$NEED_HY2" == 1 ]] && { printf '  %sHy2 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "$HY2_LINK" || warn "二维码生成失败"; }

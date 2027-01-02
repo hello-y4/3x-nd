@@ -1,28 +1,22 @@
 #!/usr/bin/env bash
-# x-nd 一键卸载：列清单，输入 yes 才删。保留 acme.sh 证书。
+# x-nd 一键卸载：与安装脚本菜单 / --ops uninstall 同一套逻辑（列清单确认后删除，
+# 恢复安装前原 unit/xnode/BBR，只删脚本记录的 ufw 规则，保留 acme.sh 证书与
+# xnd-sub 用户）。此处只定位同目录安装脚本、没有则从仓库下载后转交，
+# 不再维护第二份卸载逻辑，避免两边漂移误删用户文件。
 set -u
 [[ $EUID -eq 0 ]] || { echo "请用 root 运行：sudo bash $0"; exit 1; }
-echo "将删除："
-echo "  服务 xray-node / xray-node-sub / xray-node-hop"
-echo "  /usr/local/xray-node  /etc/xray-node"
-echo "  /usr/x-nd-summary.txt  /usr/x-nd-clash.yaml"
-echo "  BBR sysctl 配置、Hy2 跳跃 iptables 规则"
-echo "保留：acme.sh 及其证书"
-read -r -p "输入 yes 确认删除: " ans
-[[ "$ans" == yes ]] || { echo "已取消"; exit 0; }
-for s in xray-node xray-node-sub xray-node-hop; do
-  systemctl disable --now "$s" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/$s.service"
-done
-systemctl daemon-reload
-# 清跳跃规则
-for IPT in iptables ip6tables; do
-  command -v "$IPT" >/dev/null || continue
-  "$IPT" -t nat -D PREROUTING -p udp -j XRAY_NODE_HOP 2>/dev/null || true
-  "$IPT" -t nat -F XRAY_NODE_HOP 2>/dev/null || true
-  "$IPT" -t nat -X XRAY_NODE_HOP 2>/dev/null || true
-done
-rm -f /etc/sysctl.d/99-xray-node-bbr.conf
-rm -rf /usr/local/xray-node /etc/xray-node
-rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml /usr/local/bin/xnode
-echo "卸载完成。acme.sh 证书保留，未动。"
+# 终端交互时由安装脚本列清单确认；管道输入时先在此读 yes 再转交（非交互无确认不删）
+if [[ ! -t 0 && "${ASSUME_YES:-}" != 1 ]]; then
+  read -r -p "输入 yes 确认删除: " _ans || true
+  [[ "${_ans:-}" == yes ]] || { echo "已取消"; exit 0; }
+  export ASSUME_YES=1
+fi
+_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+if [[ -n "$_dir" && -f "$_dir/install-xray-node.sh" ]]; then
+  exec bash "$_dir/install-xray-node.sh" --ops uninstall
+fi
+_tmp="$(mktemp /tmp/x-nd-install.XXXXXX.sh)" || { echo "临时文件创建失败，未卸载"; exit 1; }
+trap 'rm -f "$_tmp"' EXIT
+curl -fsSL https://raw.githubusercontent.com/hello-y4/x-nd/main/install-xray-node.sh -o "$_tmp" \
+  || { echo "下载 install-xray-node.sh 失败，未卸载；联网后重试，或手动运行安装脚本菜单卸载"; exit 1; }
+bash "$_tmp" --ops uninstall
