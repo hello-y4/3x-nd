@@ -54,7 +54,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.25"
+SCRIPT_VERSION="0.9.26"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -178,11 +178,12 @@ apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary
   return 0
 }
 
-# 证书续期回调：兼容 SUB_MODE=off——只重启实际存在且运行中的脚本订阅服务，
-# 用户同名服务（无 x-nd 标记）/已停服务不碰（下次启动自然加载新证书）；
-# 权限恢复同理：无脚本订阅 unit（SUB_MODE=off）时不给 xnd-sub 私钥读权限，key 收回 600 root。
+# 证书续期回调：兼容 SUB_MODE=off——私钥组读授权以订阅服务实际启用状态为准
+# （is-enabled），不只看 unit 文件存在：SUB_MODE=off 只停用不删 unit，文件仍在；
+# 未启用（含 disabled/masked/不存在）时 key 维持 root:root 600，绝不重新开放 640。
+# 只重启实际存在且运行中的脚本订阅服务，用户同名服务（无 x-nd 标记）不碰。
 build_reload_cmd() {
-  printf '%s' "if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
+  printf '%s' "if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-enabled --quiet xray-node-sub && id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chown root:root $CERT_DIR/key.pem && chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
 }
 xnode_is_ours() { # $1=路径；脚本生成的 xnode 带标记（旧版以运维快捷命令注释识别，升级不误备份自有文件）
   [[ -f "$1" ]] && grep -qE '^# x-nd managed|^# x-nd 运维快捷命令' "$1"
@@ -207,10 +208,31 @@ restore_xnode_orig() { # 卸载恢复原 xnode；成功0失败1（备份保留�
 # crontab 合并恢复：$1=安装前快照 $2=当前 crontab；输出合并结果。
 # 只摘脚本新增的 acme --cron 行（超出原表同行数量的部分），保留安装期间外部新增行；
 # 原表有而当前缺失的行补回（脚本/外部删改不整表覆盖）。计数感知，重复行不误删。
-merge_crontab() {
-  # 空原表边界：awk NR==FNR 在首文件为空时把第二文件全误判为首文件，单独处理
+merge_crontab() { # $1=安装前快照 $2=当前 crontab [$3=脚本实际新增行记录]
+  if [[ $# -ge 3 && -f "$3" ]]; then
+    # 按脚本实际新增行（数量+内容）差异删除：外部新增的 acme 任务（含空原表场景）保留
+    awk '
+      FILENAME==ARGV[1] { orig[$0]++; origlines[++n]=$0; next }
+      FILENAME==ARGV[2] { added[$0]++; next }
+      { curlines[++m]=$0 }
+      END {
+        for (i=1;i<=m;i++) {
+          line=curlines[i]
+          if (added[line] > 0) { added[line]--; continue }
+          print line; kept[line]++
+        }
+        for (i=1;i<=n;i++) {
+          line=origlines[i]
+          if (kept[line] > 0) kept[line]--; else print line
+        }
+      }' "$1" "$3" "$2"
+    return 0
+  fi
+  # 无新增记录（旧调用）：空原表只摘一条脚本规范 acme 行，不删外部 acme 任务
   if [[ ! -s "$1" ]]; then
-    grep -vE 'acme\.sh.*--cron|--cron.*acme\.sh' "$2" 2>/dev/null || true
+    awk 'BEGIN { removed=0 }
+      !removed && /acme\.sh.*--cron.*--home.*\/root\/\.acme\.sh/ { removed=1; next }
+      { print }' "$2" 2>/dev/null || true
     return 0
   fi
   awk '
@@ -221,7 +243,6 @@ merge_crontab() {
         line=curlines[i]
         if (index(line, "acme.sh") > 0 && line ~ /--cron/) {
           if (orig_avail[line] > 0) { orig_avail[line]--; print line }
-          # 超出原表数量的 acme cron 行是脚本新增，摘掉
         } else print line
       }
       for (i=1;i<=n;i++) {
@@ -229,6 +250,16 @@ merge_crontab() {
         if (cur[line] > 0) cur[line]--; else print line
       }
     }' "$1" "$2"
+}
+# 记录脚本在某步实际新增的 crontab 行：$1=该步前捕获文件；差异追加到回滚记录并刷新捕获
+record_crontab_added() {
+  [[ -n "${ROLLBACK_DIR:-}" && -d "${ROLLBACK_DIR:-}" ]] || return 0
+  command -v crontab >/dev/null || return 0
+  local _cur="$ROLLBACK_DIR/root-crontab.after-step"
+  crontab -l >"$_cur" 2>/dev/null || : >"$_cur"
+  awk 'FILENAME==ARGV[1] { before[$0]++; next }
+       { if (before[$0] > 0) before[$0]--; else print }' "$1" "$_cur"     >>"$ROLLBACK_DIR/root-crontab.script-added" 2>/dev/null || true
+  cp -f "$_cur" "$1" 2>/dev/null || true
 }
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
@@ -1199,14 +1230,19 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
   else
     : >"$ROLLBACK_DIR/ufw-new-rules"
   fi
-  while IFS='|' read -r _ex _mode _idx _orig; do
+  while IFS='|' read -r _ex _mode _idx _type _orig; do
     if [[ "$_ex" == 1 ]]; then
       if ! _rb_safe_path "$_orig"; then _rb_fail "白名单外路径未恢复: ${_orig:-<空>}"; continue; fi
-      [[ -e "$ROLLBACK_DIR/$_idx" ]] || { _rb_fail "备份缺失: $_orig"; continue; }
+      [[ -e "$ROLLBACK_DIR/$_idx" || -L "$ROLLBACK_DIR/$_idx" ]] || { _rb_fail "备份缺失: $_orig"; continue; }
       mkdir -p "$(dirname "$_orig")" || { _rb_fail "建目录失败: $(dirname "$_orig")"; continue; }
       _rb_remove "$_orig" || { _rb_fail "删除新文件失败: $_orig"; continue; }
       cp -a "$ROLLBACK_DIR/$_idx" "$_orig" || { _rb_fail "复制恢复失败: $_orig"; continue; }
-      chmod "$_mode" "$_orig" || _rb_fail "权限恢复失败: $_orig ($_mode)"
+      # symlink（masked unit -> /dev/null）绝不 chmod：chmod 跟随链接会改目标（如 /dev/null）权限
+      if [[ "$_type" == l || -L "$_orig" ]]; then
+        [[ -L "$_orig" ]] || _rb_fail "符号链接恢复异常（恢复后非链接）: $_orig"
+      else
+        chmod "$_mode" "$_orig" || _rb_fail "权限恢复失败: $_orig ($_mode)"
+      fi
     else
       _rb_remove "$_orig" || _rb_fail "删除新增文件失败: $_orig"
     fi
@@ -1222,7 +1258,7 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
   # 不整表覆盖安装期间外部新增/修改的行
   if [[ -f "$ROLLBACK_DIR/root-crontab.state" ]] && command -v crontab >/dev/null; then
     crontab -l >"$ROLLBACK_DIR/root-crontab.current" 2>/dev/null || : >"$ROLLBACK_DIR/root-crontab.current"
-    if merge_crontab "$ROLLBACK_DIR/root-crontab" "$ROLLBACK_DIR/root-crontab.current" \
+    if merge_crontab "$ROLLBACK_DIR/root-crontab" "$ROLLBACK_DIR/root-crontab.current" "$ROLLBACK_DIR/root-crontab.script-added" \
          >"$ROLLBACK_DIR/root-crontab.merged" 2>/dev/null; then
       if [[ -s "$ROLLBACK_DIR/root-crontab.merged" ]]; then
         crontab "$ROLLBACK_DIR/root-crontab.merged" 2>/dev/null || _rb_fail "root crontab 合并恢复"
@@ -1392,7 +1428,7 @@ if [[ "$SELF_TEST_LIFECYCLE" == 1 ]]; then
 fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
-  _sc_fail=0 _sc_pid="" _sc_tmp=""
+  _sc_fail=0 _sc_pid="" _sc_tmp="" _sc_pass_n=0 _sc_fail_n=0 _sc_start=$SECONDS
   _sc_total_deadline=$((SECONDS + ${SCEN_TOTAL_TIMEOUT:-90}))
   _sc_cleanup() { # 统一清理：无论正常/失败/中断都杀后台订阅进程并删临时目录
     [[ -n "${_sc_pid:-}" ]] && { kill "$_sc_pid" 2>/dev/null || true; wait "$_sc_pid" 2>/dev/null || true; _sc_pid=""; }
@@ -1402,23 +1438,28 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   trap _sc_cleanup EXIT
   trap '_sc_cleanup; exit 130' INT
   trap '_sc_cleanup; exit 143' TERM
-  _sc_run() { # $1=说明 $2=期望子串 $3...=env；查退出码/超时/错误输出/期望子串
+  _sc_run() { # $1=说明 $2=期望子串 $3...=env；独立运行，记录耗时/退出码，失败打印输出
     local _desc="$1" _expect="$2"; shift 2
-    local _out _sc_rc=0 _remain=$(( _sc_total_deadline - SECONDS ))
-    if (( _remain <= 0 )); then warn "场景失败：$_desc（场景测试总超时 ${SCEN_TOTAL_TIMEOUT:-90}s）"; _sc_fail=1; return; fi
+    local _out _sc_rc=0 _remain=$(( _sc_total_deadline - SECONDS )) _t0=$SECONDS _dur _why=""
+    if (( _remain <= 0 )); then
+      warn "场景失败：$_desc（场景测试总超时 ${SCEN_TOTAL_TIMEOUT:-90}s）耗时 0s 退出码 -"
+      _sc_fail=1; _sc_fail_n=$((_sc_fail_n+1)); return
+    fi
     (( _remain > 12 )) && _remain=12
-    _out="$(timeout "${_remain}s" env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
+    # timeout -k：TERM 后 2s 仍不退则 KILL，确保超时子进程确实退出不残留阻塞后续场景
+    _out="$(timeout -k 2 "${_remain}s" env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
+    _dur=$((SECONDS - _t0))
     _out="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$_out")"
-    if [[ "$_sc_rc" == 124 ]]; then
-      warn "场景失败：$_desc（dry-run 超时 12s）"; _sc_fail=1
-    elif [[ "$_sc_rc" != 0 ]]; then
-      warn "场景失败：$_desc（dry-run 退出码 $_sc_rc）"; _sc_fail=1
-    elif grep -qF '[x]' <<<"$_out"; then
-      warn "场景失败：$_desc（dry-run 有错误输出）"; _sc_fail=1
-    elif grep -qF "$_expect" <<<"$_out"; then
-      log "场景通过：$_desc"
+    if [[ "$_sc_rc" == 124 || "$_sc_rc" == 137 ]]; then _why="dry-run 超时 ${_remain}s（子进程已终止）"
+    elif [[ "$_sc_rc" != 0 ]]; then _why="dry-run 退出码 $_sc_rc"
+    elif grep -qF '[x]' <<<"$_out"; then _why="dry-run 有错误输出"
+    elif ! grep -qF "$_expect" <<<"$_out"; then _why="计划缺「$_expect」"; fi
+    if [[ -z "$_why" ]]; then
+      log "场景通过：$_desc（耗时 ${_dur}s 退出码 0）"; _sc_pass_n=$((_sc_pass_n+1))
     else
-      warn "场景失败：$_desc（计划缺「$_expect」）"; _sc_fail=1
+      warn "场景失败：$_desc（$_why）耗时 ${_dur}s 退出码 $_sc_rc"
+      printf '%s\n' "$_out" | head -20 | sed 's/^/    | /' >&2
+      _sc_fail=1; _sc_fail_n=$((_sc_fail_n+1))
     fi
   }
   _sc_run "双节点+域名+短链+warp" "warp-masque" DOMAIN=node.example.com NODE_MODE=both SUB_MODE=on WARP_MODE=warp-masque
@@ -1459,7 +1500,8 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   fi
   (( SECONDS <= _sc_total_deadline )) || { warn "场景失败：场景测试总超时 ${SCEN_TOTAL_TIMEOUT:-90}s"; _sc_fail=1; }
   echo "需真机验证：首次/重复安装、卸载后重装、证书续期失败回退、降权用户读证书（dry-run 与本地实测不改系统）"
-  [[ "$_sc_fail" == 0 ]] || die "场景测试有失败项"
+  log "场景汇总：dry-run 通过 $_sc_pass_n 失败 $_sc_fail_n，总耗时 $((SECONDS - _sc_start))s"
+  [[ "$_sc_fail" == 0 ]] || die "场景测试有失败项（通过 $_sc_pass_n 失败 $_sc_fail_n）"
   log "场景测试全部通过"
   exit 0
 fi
@@ -1709,7 +1751,7 @@ MOCK_EOF
     || die "self-test 失败：普通模式回滚白名单函数未定义"
   _rb_rc=0; _rbtest="$(mktemp -d)"; mkdir -p "$_rbtest/etc" "$_rbtest/work/rollback"
   echo new >"$_rbtest/etc/config.json"; echo old >"$_rbtest/work/rollback/1"
-  printf '1|600|1|%s\n' "$_rbtest/etc/config.json" >"$_rbtest/work/rollback/manifest"
+  printf '1|600|1|f|%s\n' "$_rbtest/etc/config.json" >"$_rbtest/work/rollback/manifest"
   : >"$_rbtest/work/rollback/services"
   ( CONFIG_DIR="$_rbtest/etc" TMPDIR_WORK="$_rbtest/work" ROLLBACK_DIR="$_rbtest/work/rollback" \
       INSTALL_STARTED=1 INSTALL_OK=0 ROLLBACK_DONE=0 EXISTING=0
@@ -1722,7 +1764,7 @@ MOCK_EOF
   # 故障注入：备份缺失导致回滚失败时，快照必须保留到指定目录不被删
   _rbtest="$(mktemp -d)"; mkdir -p "$_rbtest/etc" "$_rbtest/work/rollback"
   echo new >"$_rbtest/etc/config.json"
-  printf '1|600|9|%s\n' "$_rbtest/etc/config.json" >"$_rbtest/work/rollback/manifest"
+  printf '1|600|9|f|%s\n' "$_rbtest/etc/config.json" >"$_rbtest/work/rollback/manifest"
   : >"$_rbtest/work/rollback/services"
   _rb_rc=0
   ( CONFIG_DIR="$_rbtest/etc" TMPDIR_WORK="$_rbtest/work" ROLLBACK_DIR="$_rbtest/work/rollback" \
@@ -1731,6 +1773,24 @@ MOCK_EOF
     trap 'install_exit $?' EXIT; die "故障注入：备份缺失" ) >/dev/null 2>&1 || _rb_rc=$?
   [[ -f "$_rbtest/kept/rollback/manifest" ]] \
     || die "self-test 失败：回滚失败后快照未保留"
+  rm -rf "$_rbtest"
+  # 故障注入完整路径：原 unit 为 masked（->/dev/null），中途失败 EXIT 回滚恢复链接且不改 /dev/null 权限
+  _rbtest="$(mktemp -d)"; mkdir -p "$_rbtest/etc" "$_rbtest/work/rollback" "$_rbtest/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$_rbtest/bin/systemctl"; chmod +x "$_rbtest/bin/systemctl"
+  ln -s /dev/null "$_rbtest/work/rollback/1"
+  echo script-unit >"$_rbtest/etc/xray-node.service"
+  printf '1||1|l|%s\n' "$_rbtest/etc/xray-node.service" >"$_rbtest/work/rollback/manifest"
+  printf 'xray-node\tmasked\tinactive\t\n' >"$_rbtest/work/rollback/services"
+  _devnull_before="$(stat -c %a /dev/null)"
+  _rb_rc=0
+  ( PATH="$_rbtest/bin:$PATH" CONFIG_DIR="$_rbtest/etc" TMPDIR_WORK="$_rbtest/work" ROLLBACK_DIR="$_rbtest/work/rollback" \
+      INSTALL_STARTED=1 INSTALL_OK=0 ROLLBACK_DONE=0 EXISTING=1
+    trap 'install_exit $?' EXIT; die "故障注入：masked 原 unit 中途失败" ) >/dev/null 2>&1 || _rb_rc=$?
+  [[ "$_rb_rc" == 1 ]] || die "self-test 失败：masked 回滚故障注入退出码 $_rb_rc != 1"
+  [[ -L "$_rbtest/etc/xray-node.service" && "$(readlink "$_rbtest/etc/xray-node.service")" == /dev/null ]] \
+    || die "self-test 失败：masked 原 unit 未经 EXIT 回滚恢复为链接"
+  [[ "$(stat -c %a /dev/null)" == "$_devnull_before" ]] \
+    || die "self-test 失败：回滚 chmod 跟随链接改了 /dev/null 权限"
   rm -rf "$_rbtest"
   # 故障注入：BBR 运行参数恢复失败时备份保留、返回非零（sysctl 打桩失败）
   _bbrtest="$(mktemp -d)"; mkdir -p "$_bbrtest/bin" "$_bbrtest/sysctl.d" "$_bbrtest/etc"
@@ -1799,6 +1859,26 @@ MOCK_EOF
   grep -q '/usr/bin/backup' "$_ctest/merged3" || die "self-test 失败：空当前表 crontab 合并未补回原行"
   [[ -z "$(merge_crontab "$_ctest/empty" "$_ctest/empty")" ]] \
     || die "self-test 失败：双空 crontab 合并应为空"
+  # 空原表 + 安装期间外部新增 acme 任务：按脚本实际新增记录只删脚本那条，外部 acme 保留
+  printf '%s\n' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' >"$_ctest/added"
+  printf '%s\n' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' \
+    '15 2 * * * "/opt/other/.acme.sh"/acme.sh --cron --home "/opt/other/.acme.sh"' \
+    '30 4 * * * /opt/external-job' >"$_ctest/cur3"
+  merge_crontab "$_ctest/empty" "$_ctest/cur3" "$_ctest/added" >"$_ctest/merged4"
+  ! grep -q '/root/.acme.sh' "$_ctest/merged4" \
+    || die "self-test 失败：空原表未摘脚本实际新增 acme 行"
+  grep -q '/opt/other/.acme.sh' "$_ctest/merged4" && grep -q 'external-job' "$_ctest/merged4" \
+    || die "self-test 失败：空原表误删安装期间外部新增 acme 任务"
+  # 脚本未新增（added 为空）时外部 acme 全部保留；同内容两条只删脚本一条
+  : >"$_ctest/added-empty"
+  merge_crontab "$_ctest/empty" "$_ctest/cur3" "$_ctest/added-empty" >"$_ctest/merged5"
+  [[ "$(grep -c -- '--cron' "$_ctest/merged5")" == 2 ]] \
+    || die "self-test 失败：脚本未新增时不应删外部 acme 任务"
+  printf '%s\n' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' \
+    '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' >"$_ctest/cur4"
+  merge_crontab "$_ctest/empty" "$_ctest/cur4" "$_ctest/added" >"$_ctest/merged6"
+  [[ "$(grep -c -- '--cron' "$_ctest/merged6")" == 1 ]] \
+    || die "self-test 失败：同内容 acme 两条应只删脚本新增一条"
   rm -rf "$_ctest"
   # masked unit 备份/恢复：符号链接不写穿 /dev/null，恢复为链接本身
   _mtest="$(mktemp -d)"; mkdir -p "$_mtest/bin" "$_mtest/etc" "$_mtest/units"
@@ -1823,14 +1903,39 @@ MOCK_EOF
   [[ "$(stat -c %a "$_ptest/cert/key.pem")" == 600 ]] \
     || die "self-test 失败：SUB_MODE=off 私钥未收回 600"
   rm -rf "$_ptest"
-  # 续期回调：SUB_MODE=off 兼容（只重启运行中的脚本订阅服务，权限按组存在与否）
-  _rcmd="$(build_reload_cmd)"
-  grep -q 'is-active --quiet xray-node-sub' <<<"$_rcmd" \
-    || die "self-test 失败：续期回调未按订阅服务实际状态重启"
-  grep -q 'restart xray-node xray-node-sub' <<<"$_rcmd" \
-    && die "self-test 失败：续期回调仍无条件重启订阅服务"
-  grep -q "grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && id $SUB_USER" <<<"$_rcmd" \
-    || die "self-test 失败：续期回调未按订阅 unit 存在才授予私钥组读"
+  # 续期回调模拟：关订阅（unit 文件仍在但未启用）触发续期，私钥不得重新开放 640
+  _rtest="$(mktemp -d)"; mkdir -p "$_rtest/bin" "$_rtest/units" "$_rtest/cert"
+  printf '# x-nd managed\n[Service]\n' >"$_rtest/units/xray-node-sub.service"
+  echo key >"$_rtest/cert/key.pem"; chmod 600 "$_rtest/cert/key.pem"
+  # systemctl 打桩：is-enabled 按 $_rtest/enabled 文件决定，restart 记录调用
+  printf '#!/bin/sh\ncase "$1" in is-enabled) [ -f "%s/enabled" ];; is-active) [ -f "%s/enabled" ];; restart) echo "$2" >>"%s/restarts";; esac\n' \
+    "$_rtest" "$_rtest" "$_rtest" >"$_rtest/bin/systemctl"
+  printf '#!/bin/sh\nexit 0\n' >"$_rtest/bin/id"
+  printf '#!/bin/sh\necho "$@" >>"%s/chgrp-calls"\n' "$_rtest" >"$_rtest/bin/chgrp"
+  printf '#!/bin/sh\necho "$@" >>"%s/chown-calls"\n' "$_rtest" >"$_rtest/bin/chown"
+  chmod +x "$_rtest/bin/"*
+  _rcmd="$(UNIT_DIR="$_rtest/units" CERT_DIR="$_rtest/cert" build_reload_cmd)"
+  grep -q 'is-enabled --quiet xray-node-sub' <<<"$_rcmd" \
+    || die "self-test 失败：续期回调未以订阅服务启用状态授权私钥组读"
+  PATH="$_rtest/bin:$PATH" bash -c "$_rcmd" >/dev/null 2>&1 \
+    || die "self-test 失败：关订阅续期回调执行失败"
+  [[ "$(stat -c %a "$_rtest/cert/key.pem")" == 600 ]] \
+    || die "self-test 失败：关订阅后续期回调重新开放私钥 640"
+  [[ ! -s "$_rtest/chgrp-calls" ]] \
+    || die "self-test 失败：关订阅后续期回调仍 chgrp 私钥给 xnd-sub"
+  grep -q 'root:root' "$_rtest/chown-calls" \
+    || die "self-test 失败：关订阅续期回调未维持私钥 root:root"
+  ! grep -q 'xray-node-sub' "$_rtest/restarts" 2>/dev/null \
+    || die "self-test 失败：关订阅续期回调仍重启订阅服务"
+  # 启用状态下续期：应授予 640 并重启订阅服务
+  : >"$_rtest/enabled"; rm -f "$_rtest/restarts" "$_rtest/chgrp-calls"
+  PATH="$_rtest/bin:$PATH" bash -c "$_rcmd" >/dev/null 2>&1 \
+    || die "self-test 失败：启用订阅续期回调执行失败"
+  [[ "$(stat -c %a "$_rtest/cert/key.pem")" == 640 ]] \
+    || die "self-test 失败：启用订阅续期回调未恢复私钥 640"
+  grep -q 'xray-node-sub' "$_rtest/restarts" \
+    || die "self-test 失败：启用订阅续期回调未重启订阅服务"
+  rm -rf "$_rtest"
   log "self-test 回滚行为测试通过（普通模式函数定义 + die 故障注入真恢复 + 失败保留快照/BBR备份/unit状态）"
   # 静态断言：先剔除断言行本身再 grep，防字符串只出现在断言里假阳性
   _self_src="$(mktemp)"; grep -v 'self-test 失败' "$0" >"$_self_src"
@@ -2584,13 +2689,18 @@ ROLLBACK_DIR="$TMPDIR_WORK/rollback"
 mkdir -p "$ROLLBACK_DIR"
 : >"$ROLLBACK_DIR/manifest"
 _rb_idx=0
-_rb_add() { # $1=路径（文件或目录）
+_rb_add() { # $1=路径（文件/目录/symlink）；manifest: 存在|权限|序号|类型l/d/f/o|路径
   _rb_idx=$((_rb_idx+1))
-  if [[ -e "$1" ]]; then
+  if [[ -e "$1" || -L "$1" ]]; then
     cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || return 1
-    echo "1|$(stat -c %a "$1" 2>/dev/null || echo 644)|$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
+    local _type=o _mode=""
+    if [[ -L "$1" ]]; then _type=l
+    elif [[ -d "$1" ]]; then _type=d; _mode="$(stat -c %a "$1" 2>/dev/null || echo 755)"
+    elif [[ -f "$1" ]]; then _type=f; _mode="$(stat -c %a "$1" 2>/dev/null || echo 644)"
+    else _mode="$(stat -c %a "$1" 2>/dev/null || echo 644)"; fi
+    echo "1|$_mode|$_rb_idx|$_type|$1" >>"$ROLLBACK_DIR/manifest"
   else
-    echo "0||$_rb_idx|$1" >>"$ROLLBACK_DIR/manifest"
+    echo "0||$_rb_idx|-|$1" >>"$ROLLBACK_DIR/manifest"
   fi
 }
 for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" \
@@ -2640,6 +2750,7 @@ if command -v crontab >/dev/null && crontab -l >"$ROLLBACK_DIR/root-crontab" 2>/
 else
   : >"$ROLLBACK_DIR/root-crontab"; echo absent >"$ROLLBACK_DIR/root-crontab.state"
 fi
+: >"$ROLLBACK_DIR/root-crontab.script-added" # 脚本实际新增 crontab 行记录（回滚按此差异删除）
 printf '%s %s\n' "$(systemctl is-enabled cron 2>/dev/null || echo not-found)" \
   "$(systemctl is-active cron 2>/dev/null || echo inactive)" >"$ROLLBACK_DIR/cron-service.state"
 [[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
@@ -2789,6 +2900,8 @@ fi
 mkdir -p "$CERT_DIR"
 HY2_INSECURE=0
 install_acme() {
+  local _cron_before="$TMPDIR_WORK/crontab-before-acme"
+  if command -v crontab >/dev/null; then crontab -l >"$_cron_before" 2>/dev/null || : >"$_cron_before"; else : >"$_cron_before"; fi
   if [[ ! -x /root/.acme.sh/acme.sh ]]; then
     # 固定版本 + 官方来源，不再 curl|sh 拉最新；注意：固定版本≠来源认证，下载后哈希只是记录、无独立可信预期值比对
     local _acme_url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_VERSION.tar.gz"
@@ -2812,8 +2925,10 @@ install_acme() {
         || { rm -rf "$_acme_tmp"; die "acme.sh 安装失败"; }
     fi
     rm -rf "$_acme_tmp"
+    record_crontab_added "$_cron_before" # acme --install 可能已加 cron 行，立即记录实际新增
   fi
   /root/.acme.sh/acme.sh --install-cronjob >/dev/null 2>&1 || true
+  record_crontab_added "$_cron_before"
   # 清掉旧版本存下的 admin@IP 无效邮箱（LE invalidContact），否则不填邮箱也会带上
   if [[ -d /root/.acme.sh ]]; then
     grep -rlE "ACCOUNT_EMAIL=.*@[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" \
