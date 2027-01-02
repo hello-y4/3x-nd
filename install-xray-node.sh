@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.18"
+SCRIPT_VERSION="0.9.19"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -76,12 +76,30 @@ log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
-# 安装成功后清理残余：临时目录/下载文件、wget 副本、旧备份目录（不动汇总/Clash/证书/配置）
+# 安装状态机：EXIT trap 统一入口。die 的显式 exit 不触发 ERR trap，
+# 故回滚挂 EXIT：INSTALL_STARTED=1 后失败/信号退出必回滚；成功置 INSTALL_OK=1；
+# 菜单退出/确认取消发生在 INSTALL_STARTED 置位前，不回滚；ROLLBACK_DONE 防重复。
+INSTALL_STARTED=0; INSTALL_OK=0; ROLLBACK_DONE=0; ERR_LINE=""
+install_exit() { # $1=退出码
+  local _rc="$1"
+  trap - EXIT INT TERM ERR
+  if [[ "$INSTALL_STARTED" == 1 && "$INSTALL_OK" == 0 && "$ROLLBACK_DONE" == 0 ]]; then
+    ROLLBACK_DONE=1
+    if declare -F on_install_error >/dev/null; then
+      on_install_error "${ERR_LINE:-?}" "$_rc" || warn "回滚处理本身有失败项，见上方清单"
+    else
+      warn "安装在回滚函数就绪前失败，无快照可恢复"
+    fi
+  fi
+  # 只删本脚本 mktemp 记录在案的临时目录（CF token 配置文件也在其中，一并删除）
+  [[ -n "${TMPDIR_WORK:-}" && "$TMPDIR_WORK" == /tmp/* && -d "$TMPDIR_WORK" ]] && rm -rf "$TMPDIR_WORK"
+  exit "$_rc"
+}
+
+# 安装成功后清理残余：只删记录在案的本脚本临时目录，不通配删用户文件
 cleanup_residuals() {
-  [[ -n "${TMPDIR_WORK:-}" ]] && rm -rf "$TMPDIR_WORK"
-  rm -f /tmp/install-xray-node.sh /tmp/install-xray-node.sh.[0-9]*
-  rm -rf /root/xray-node-backup-*
-  log "已清理残余临时/备份文件"
+  [[ -n "${TMPDIR_WORK:-}" && "$TMPDIR_WORK" == /tmp/* && -d "$TMPDIR_WORK" ]] && rm -rf "$TMPDIR_WORK"
+  log "已清理残余临时文件"
 }
 
 # 交互界面配色（非终端输出时自动关闭，不污染日志）
@@ -116,8 +134,9 @@ SUMMARY="/usr/x-nd-summary.txt"
 CLASH_FILE="/usr/x-nd-clash.yaml"
 ACME_VERSION="${ACME_VERSION:-3.1.8}"  # acme.sh 固定版本（官方 archive，无官方 sha256 文件，下载后记录实际哈希）
 SUB_USER="xnd-sub"
-ensure_sub_user() { # 订阅服务专用低权限系统用户（卸载保留，避免 uid 复用风险）
+ensure_sub_user() { # 订阅服务专用低权限系统用户（用户资产：卸载/回滚均保留不删，避免 uid 复用）
   id "$SUB_USER" >/dev/null 2>&1 && return 0
+  log "创建订阅系统用户 $SUB_USER（保留不回滚删除，避免 uid 复用）"
   useradd --system --no-create-home --shell /usr/sbin/nologin "$SUB_USER" 2>/dev/null \
     || useradd --system --no-create-home --shell /bin/false "$SUB_USER" \
     || die "创建订阅服务用户 $SUB_USER 失败"
@@ -773,16 +792,29 @@ hop_chain_owned() { # $1=iptables命令 $2=链名 [$3=预期REDIRECT端口，空
   _rules="$(grep -c "^-A $2 " <<<"$_chain" || true)"
   [[ "$_rules" == 2 ]]
 }
-clean_hop_chain() { # $1=iptables命令 $2=链名；不存在/已清理返回0，非x-nd所有返回1不删
+clean_hop_chain() { # $1=iptables命令 $2=链名；不存在/已清理0，非所有1，外部引用保留整链2，清理失败1
   "$1" -t nat -S "$2" >/dev/null 2>&1 || return 0
   hop_chain_owned "$1" "$2" || return 1
+  # 清理前查所有引用该链的跳转：有外部未标记引用则保留整链不 -F（否则会改变他人转发）
+  local _refs _ext
+  _refs="$("$1" -t nat -S PREROUTING 2>/dev/null | grep -E -- " -j $2( |$)" || true)"
+  _ext="$(grep -v 'x-nd managed' <<<"$_refs" || true)"
+  if [[ "$2" == XRAY_NODE_HOP ]]; then # 旧链兼容：一条无标记 udp 跳转视为脚本的
+    _ext="$(grep -vxF -- "-A PREROUTING -p udp -j XRAY_NODE_HOP" <<<"$_ext" || true)"
+  fi
+  if [[ -n "${_ext//[[:space:]]/}" ]]; then
+    warn "$1 链 $2 仍被外部未标记规则引用，保留整链不清理：$_ext"
+    return 2
+  fi
   # 只删带 x-nd 标记的 PREROUTING 跳转（旧链跳转无标记，链所有权已验证后删一条兼容）
   while "$1" -t nat -C PREROUTING -p udp -m comment --comment "x-nd managed" -j "$2" >/dev/null 2>&1; do
-    "$1" -t nat -D PREROUTING -p udp -m comment --comment "x-nd managed" -j "$2" >/dev/null 2>&1 || break
+    "$1" -t nat -D PREROUTING -p udp -m comment --comment "x-nd managed" -j "$2" >/dev/null 2>&1 || return 1
   done
-  [[ "$2" == XRAY_NODE_HOP ]] && { "$1" -t nat -D PREROUTING -p udp -j "$2" >/dev/null 2>&1 || true; }
-  "$1" -t nat -F "$2" >/dev/null 2>&1 || true
-  "$1" -t nat -X "$2" >/dev/null 2>&1 || true
+  if [[ "$2" == XRAY_NODE_HOP ]]; then
+    "$1" -t nat -D PREROUTING -p udp -j "$2" >/dev/null 2>&1 || true
+  fi
+  "$1" -t nat -F "$2" >/dev/null 2>&1 || return 1
+  "$1" -t nat -X "$2" >/dev/null 2>&1 || return 1
   return 0
 }
 build_hop_sh() { # $1=on/off $2=range $3=hy2_port
@@ -800,15 +832,26 @@ _chain_owned() { # $1=链名 [$2=预期端口] 完整结构：精确标记+单�
   fi
   [[ "$(grep -c "^-A $1 " <<<"$_c" || true)" == 2 ]]
 }
-_clean_chain() { # $1=链名；不存在/已清理0，非所有1
+_clean_chain() { # $1=链名；不存在/已清理0，非所有/失败1，外部引用保留整链2
   "$IPT" -t nat -S "$1" >/dev/null 2>&1 || return 0
   _chain_owned "$1" || return 1
+  _refs="$("$IPT" -t nat -S PREROUTING 2>/dev/null | grep -E -- " -j $1( |$)" || true)"
+  _ext="$(grep -v 'x-nd managed' <<<"$_refs" || true)"
+  if [[ "$1" == XRAY_NODE_HOP ]]; then
+    _ext="$(grep -vxF -- "-A PREROUTING -p udp -j XRAY_NODE_HOP" <<<"$_ext" || true)"
+  fi
+  if [[ -n "${_ext//[[:space:]]/}" ]]; then
+    echo "[!] $IPT 链 $1 仍被外部未标记规则引用，保留整链不清理" >&2
+    return 2
+  fi
   while "$IPT" -t nat -C PREROUTING -p udp -m comment --comment "x-nd managed" -j "$1" >/dev/null 2>&1; do
-    "$IPT" -t nat -D PREROUTING -p udp -m comment --comment "x-nd managed" -j "$1" >/dev/null 2>&1 || break
+    "$IPT" -t nat -D PREROUTING -p udp -m comment --comment "x-nd managed" -j "$1" >/dev/null 2>&1 || return 1
   done
-  [[ "$1" == XRAY_NODE_HOP ]] && { "$IPT" -t nat -D PREROUTING -p udp -j "$1" >/dev/null 2>&1 || true; }
-  "$IPT" -t nat -F "$1" >/dev/null 2>&1 || true
-  "$IPT" -t nat -X "$1" >/dev/null 2>&1 || true
+  if [[ "$1" == XRAY_NODE_HOP ]]; then
+    "$IPT" -t nat -D PREROUTING -p udp -j "$1" >/dev/null 2>&1 || true
+  fi
+  "$IPT" -t nat -F "$1" >/dev/null 2>&1 || return 1
+  "$IPT" -t nat -X "$1" >/dev/null 2>&1 || return 1
   return 0
 }
 for IPT in iptables ip6tables; do
@@ -822,7 +865,7 @@ HOP_EOF
   if [[ "$1" == on ]]; then
     cat <<HOP_ON_EOF
   if ! _clean_chain XND_HOP; then
-    echo "[x] \$IPT 存在同名链 XND_HOP 且非 x-nd 所有（结构不符），拒绝删除，请手动处理" >&2
+    echo "[x] \$IPT 同名链 XND_HOP 非 x-nd 所有或仍被外部规则引用，拒绝清理，请手动处理" >&2
     exit 1
   fi
   "\$IPT" -t nat -N XND_HOP || exit 1
@@ -859,7 +902,192 @@ EOF
 
 if [[ "$SELF_TEST_WARP" == 1 ]]; then
   command -v jq >/dev/null || die "--self-test-warp 需要 jq"
-  TMPDIR_WORK="$(mktemp -d)"
+  _rb_safe_path() { # 回滚删除白名单：非空且只允许脚本自有范围
+  [[ -n "$1" ]] || return 1
+  case "$1" in
+    "$CONFIG_DIR"/*|"$CERT_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
+    /etc/systemd/system/xray-node*.service|/etc/sysctl.d/99-xray-node-bbr.conf) return 0 ;;
+    /etc/apt/sources.list.d/cloudflared.list|/etc/apt/sources.list.d/cloudflared.list.bak-xnd) return 0 ;;
+    /usr/x-nd-*|/root/.acme.sh|/root/.acme.sh/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+_rb_remove() { # $1=路径，白名单外跳过并 warn 返回1；rm -rf 仅目录
+  if ! _rb_safe_path "$1"; then warn "回滚跳过白名单外路径: ${1:-<空>}"; return 1; fi
+  if [[ -d "$1" && ! -L "$1" ]]; then rm -rf -- "$1"; else rm -f -- "$1"; fi
+}
+on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，不吞错误
+  set +e
+  local ROLLBACK_FAILS=()
+  _rb_fail() { ROLLBACK_FAILS+=("$1"); warn "回滚失败：$1"; }
+  _rb_run() { # $1=说明 $2...=命令
+    local _desc="$1"; shift
+    "$@" >/dev/null 2>&1 || _rb_fail "$_desc"
+  }
+  warn "脚本在第 $1 行出错（退出码 ${2:-1}），已停止"
+  if [[ ! -f "${ROLLBACK_DIR:-}/manifest" ]]; then
+    warn "无回滚快照，已完成步骤不会自动回滚，修复后直接重跑即可"
+    return 0
+  fi
+  warn "回滚到安装前状态快照（文件/服务/系统参数/防火墙/外部修改）"
+  # 先保存本次 ufw 新建清单（manifest 恢复会覆盖/删除 ufw-rules.txt，之后就读不到了）
+  if [[ -f "$CONFIG_DIR/ufw-rules.txt" ]]; then
+    cp -f "$CONFIG_DIR/ufw-rules.txt" "$ROLLBACK_DIR/ufw-new-rules" 2>/dev/null || : >"$ROLLBACK_DIR/ufw-new-rules"
+  else
+    : >"$ROLLBACK_DIR/ufw-new-rules"
+  fi
+  while IFS='|' read -r _ex _mode _idx _orig; do
+    if [[ "$_ex" == 1 ]]; then
+      if ! _rb_safe_path "$_orig"; then _rb_fail "白名单外路径未恢复: ${_orig:-<空>}"; continue; fi
+      [[ -e "$ROLLBACK_DIR/$_idx" ]] || { _rb_fail "备份缺失: $_orig"; continue; }
+      mkdir -p "$(dirname "$_orig")" || { _rb_fail "建目录失败: $(dirname "$_orig")"; continue; }
+      _rb_remove "$_orig" || { _rb_fail "删除新文件失败: $_orig"; continue; }
+      cp -a "$ROLLBACK_DIR/$_idx" "$_orig" || { _rb_fail "复制恢复失败: $_orig"; continue; }
+      chmod "$_mode" "$_orig" || _rb_fail "权限恢复失败: $_orig ($_mode)"
+    else
+      _rb_remove "$_orig" || _rb_fail "删除新增文件失败: $_orig"
+    fi
+  done <"$ROLLBACK_DIR/manifest"
+  # 系统参数：恢复 BBR 运行值（不只配置文件）
+  if [[ -f "$ROLLBACK_DIR/sysparams" ]]; then
+    _cc="$(sed -n 's/^tcp_congestion_control=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
+    _qd="$(sed -n 's/^default_qdisc=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
+    if [[ -n "$_cc" ]]; then _rb_run "拥塞控制恢复 $_cc" sysctl -w "net.ipv4.tcp_congestion_control=$_cc"; else warn "回滚：原拥塞控制未取得，跳过恢复不猜值"; fi
+    if [[ -n "$_qd" ]]; then _rb_run "qdisc 恢复 $_qd" sysctl -w "net.core.default_qdisc=$_qd"; else warn "回滚：原 qdisc 未取得，跳过恢复不猜值"; fi
+  fi
+  # 外部修改：root crontab（acme cron）恢复安装前内容；原无则只删 acme 行
+  if [[ -f "$ROLLBACK_DIR/root-crontab.state" ]] && command -v crontab >/dev/null; then
+    if grep -qx existed "$ROLLBACK_DIR/root-crontab.state"; then
+      crontab "$ROLLBACK_DIR/root-crontab" 2>/dev/null || _rb_fail "root crontab 恢复"
+    elif crontab -l >/dev/null 2>&1; then
+      crontab -l 2>/dev/null | grep -v '\.acme\.sh/acme\.sh' | crontab - 2>/dev/null \
+        || _rb_fail "root crontab acme 行清理"
+    fi
+  fi
+  # 外部修改：CF DNS A 记录恢复原内容；本次新建则删除
+  if [[ -f "$ROLLBACK_DIR/cf-dns-before.json" && -f "$TMPDIR_WORK/cf-curl.cfg" ]]; then
+    _cf_zone="$(jq -r '.zone_id // empty' "$ROLLBACK_DIR/cf-dns-before.json" 2>/dev/null)"
+    _cf_id="$(jq -r '.record.id // empty' "$ROLLBACK_DIR/cf-dns-before.json" 2>/dev/null)"
+    _cf_created="$(jq -r '.created_id // empty' "$ROLLBACK_DIR/cf-dns-before.json" 2>/dev/null)"
+    if [[ -n "$_cf_zone" && -n "$_cf_id" ]]; then
+      jq '.record | {type,name,content,ttl,proxied}' "$ROLLBACK_DIR/cf-dns-before.json" >"$ROLLBACK_DIR/cf-dns-restore.json" 2>/dev/null
+      curl -sS --connect-timeout 15 --max-time 60 -K "$TMPDIR_WORK/cf-curl.cfg" -X PUT \
+        --data @"$ROLLBACK_DIR/cf-dns-restore.json" \
+        "https://api.cloudflare.com/client/v4/zones/$_cf_zone/dns_records/$_cf_id" 2>/dev/null \
+        | jq -e '.success' >/dev/null 2>&1 || _rb_fail "CF DNS A 记录原内容恢复"
+    elif [[ -n "$_cf_zone" && -n "$_cf_created" ]]; then
+      curl -sS --connect-timeout 15 --max-time 60 -K "$TMPDIR_WORK/cf-curl.cfg" -X DELETE \
+        "https://api.cloudflare.com/client/v4/zones/$_cf_zone/dns_records/$_cf_created" 2>/dev/null \
+        | jq -e '.success' >/dev/null 2>&1 || _rb_fail "CF DNS 本次新建 A 记录删除"
+    fi
+  fi
+  # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
+  if command -v ufw >/dev/null && [[ -f "$ROLLBACK_DIR/ufw-new-rules" ]]; then
+    while read -r _rule; do
+      [[ -n "$_rule" ]] || continue
+      grep -qx "$_rule" "$ROLLBACK_DIR/ufw-before" 2>/dev/null \
+        || _rb_run "ufw 删除新建规则 $_rule" ufw delete allow "$_rule"
+    done <"$ROLLBACK_DIR/ufw-new-rules"
+  fi
+  # 防火墙：hop 链恢复旧状态（无旧链删链，有旧链按保存规则重建；外部引用保留整链）
+  for _ipt in iptables ip6tables; do
+    command -v "$_ipt" >/dev/null || continue
+    for _hop_chain in XND_HOP XRAY_NODE_HOP; do
+      clean_hop_chain "$_ipt" "$_hop_chain"
+      _clean_rc=$?
+      if [[ "$_clean_rc" == 2 ]]; then
+        warn "回滚：$_ipt 链 $_hop_chain 仍被外部规则引用，保留整链"
+      elif [[ "$_clean_rc" != 0 ]] && "$_ipt" -t nat -S "$_hop_chain" >/dev/null 2>&1 \
+           && hop_chain_owned "$_ipt" "$_hop_chain"; then
+        _rb_fail "$_ipt hop 链 $_hop_chain 清理"
+      fi
+      # 旧链快照仅在链当前不存在时重建（外国链未被动过则不重复恢复）
+      if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" ]] && ! "$_ipt" -t nat -S "$_hop_chain" >/dev/null 2>&1; then
+        "$_ipt" -t nat -N "$_hop_chain" 2>/dev/null || _rb_fail "$_ipt hop 链 $_hop_chain 重建"
+        # iptables-restore 解析保存格式，带引号 --comment 不拆错；PREROUTING 跳转已存在则跳过防重复
+        { echo "*nat"
+          grep -E "^-A $_hop_chain " "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" || true
+          while read -r _pre_line; do
+            "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep -qxF -- "$_pre_line" || echo "$_pre_line"
+          done < <(grep -E "^-A PREROUTING .* -j $_hop_chain( |$)" "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" || true)
+          echo "COMMIT"; } | "${_ipt}-restore" --noflush 2>/dev/null \
+          || _rb_fail "$_ipt hop 链 $_hop_chain 规则恢复"
+      fi
+    done
+  done
+  _rb_run "systemctl daemon-reload" systemctl daemon-reload
+  # cron 服务原状态（只恢复 enable/active，不碰 unit 文件）
+  if [[ -f "$ROLLBACK_DIR/cron-service.state" ]]; then
+    read -r _cron_en _cron_ac <"$ROLLBACK_DIR/cron-service.state" || true
+    case "${_cron_en:-}" in
+      enabled) _rb_run "cron enable 恢复" systemctl enable cron ;;
+      disabled) _rb_run "cron disable 恢复" systemctl disable cron ;;
+    esac
+    case "${_cron_ac:-}" in
+      active) _rb_run "cron start 恢复" systemctl start cron ;;
+      inactive|failed) _rb_run "cron stop 恢复" systemctl stop cron ;;
+    esac
+  fi
+  while IFS=$'\t' read -r _svc _enabled _active _fragment; do
+    # 只处理脚本自有 unit 名，not-found 清理不碰其他 unit
+    case "$_svc" in xray-node|xray-node-sub|xray-node-hop) ;; *) continue ;; esac
+    case "$_enabled" in
+      enabled) _rb_run "$_svc unmask" systemctl unmask "$_svc"; _rb_run "$_svc enable 恢复" systemctl enable "$_svc" ;;
+      disabled) _rb_run "$_svc unmask" systemctl unmask "$_svc"; _rb_run "$_svc disable 恢复" systemctl disable "$_svc" ;;
+      masked) _rb_run "$_svc mask 恢复" systemctl mask "$_svc" ;;
+      masked-runtime) _rb_run "$_svc mask --runtime 恢复" systemctl mask --runtime "$_svc" ;;
+      enabled-runtime) _rb_run "$_svc unmask" systemctl unmask "$_svc"; _rb_run "$_svc enable --runtime 恢复" systemctl enable --runtime "$_svc" ;;
+      linked|linked-runtime)
+        # linked 在 /etc、linked-runtime 在 /run，分别按原位置重建链接
+        _link_dir="/etc/systemd/system"; [[ "$_enabled" == linked-runtime ]] && _link_dir="/run/systemd/system"
+        _rb_run "$_svc unmask" systemctl unmask "$_svc"
+        if [[ -n "${_fragment:-}" && -f "$_fragment" && "$_fragment" != "$_link_dir/$_svc.service" ]]; then
+          ln -sf "$_fragment" "$_link_dir/$_svc.service" 2>/dev/null \
+            || _rb_fail "$_svc $_enabled 链接重建 ($_link_dir)"
+          _rb_run "systemctl daemon-reload (linked)" systemctl daemon-reload
+        else
+          _rb_fail "$_svc 原为 $_enabled 但 FragmentPath 不可用（${_fragment:-空}），链接未恢复"
+        fi ;;
+      not-found)
+        _rb_run "$_svc disable (not-found 清理)" systemctl disable "$_svc"
+        rm -f "/etc/systemd/system/multi-user.target.wants/$_svc.service" \
+              "/run/systemd/system/multi-user.target.wants/$_svc.service" \
+              "/etc/systemd/system/$_svc.service" "/run/systemd/system/$_svc.service" \
+          || _rb_fail "$_svc not-found 残留链接清理" ;;
+      static|indirect|generated|transient)
+        # 策略：这些状态由 systemd/其他 unit 管理，脚本不强行恢复 enable 关系
+        warn "回滚：服务 $_svc 原状态 $_enabled 由 systemd 管理，不恢复 enable 关系" ;;
+      *) warn "回滚：服务 $_svc 原状态 ${_enabled:-未知} 无恢复策略，跳过" ;;
+    esac
+    case "$_active" in
+      active) _rb_run "$_svc restart 恢复" systemctl restart "$_svc" ;;
+      inactive) _rb_run "$_svc stop 恢复" systemctl stop "$_svc" ;;
+      failed) # failed 本身无法还原（失败原因/计数不可重建），按 stop 处理并清失败标记
+        _rb_run "$_svc stop (failed)" systemctl stop "$_svc"
+        _rb_run "$_svc reset-failed" systemctl reset-failed "$_svc" ;;
+      activating|deactivating) # 过渡状态无法精确还原，按目标态近似并明示
+        warn "回滚：服务 $_svc 原为过渡状态 $_active，近似恢复"
+        [[ "$_active" == activating ]] && _rb_run "$_svc restart (activating 近似)" systemctl restart "$_svc" \
+          || _rb_run "$_svc stop (deactivating 近似)" systemctl stop "$_svc" ;;
+    esac
+  done <"$ROLLBACK_DIR/services"
+  if (( ${#ROLLBACK_FAILS[@]} > 0 )); then
+    warn "回滚完成但有 ${#ROLLBACK_FAILS[@]} 项失败，需手动处理："
+    printf '  - %s\n' "${ROLLBACK_FAILS[@]}" >&2
+    return 1
+  fi
+  if [[ "${EXISTING:-0}" == 1 ]]; then
+    if systemctl is-active --quiet xray-node; then
+      warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
+    else
+      warn "已回滚文件但旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
+    fi
+  else
+    warn "已回滚到安装前状态；修复问题后重跑脚本"
+  fi
+  return 0
+}
+TMPDIR_WORK="$(mktemp -d)"
   trap 'rm -rf "$TMPDIR_WORK"' EXIT
   if register_warp_masque; then
     build_warp_outbound "$TMPDIR_WORK/warp-reg.json" | jq -e '.tag == "warp-masque" and .settings.address' >/dev/null \
@@ -902,11 +1130,18 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   trap _sc_cleanup EXIT
   trap '_sc_cleanup; exit 130' INT
   trap '_sc_cleanup; exit 143' TERM
-  _sc_run() { # $1=说明 $2=期望子串 $3...=env
+  _sc_run() { # $1=说明 $2=期望子串 $3...=env；查退出码/超时/错误输出/期望子串
     local _desc="$1" _expect="$2"; shift 2
-    local _out
-    _out="$(timeout 12s env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')" || true
-    if grep -qF "$_expect" <<<"$_out"; then
+    local _out _sc_rc=0
+    _out="$(timeout 12s env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
+    _out="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$_out")"
+    if [[ "$_sc_rc" == 124 ]]; then
+      warn "场景失败：$_desc（dry-run 超时 12s）"; _sc_fail=1
+    elif [[ "$_sc_rc" != 0 ]]; then
+      warn "场景失败：$_desc（dry-run 退出码 $_sc_rc）"; _sc_fail=1
+    elif grep -qF '[x]' <<<"$_out"; then
+      warn "场景失败：$_desc（dry-run 有错误输出）"; _sc_fail=1
+    elif grep -qF "$_expect" <<<"$_out"; then
       log "场景通过：$_desc"
     else
       warn "场景失败：$_desc（计划缺「$_expect」）"; _sc_fail=1
@@ -1056,7 +1291,7 @@ case "$op" in
     line="$(fmt "$@")"; grep -qxF -- "$line" "$file" 2>/dev/null || exit 1
     grep -vxF -- "$line" "$file" >"$file.tmp" || true; mv "$file.tmp" "$file" ;;
   -F) [[ -f "$file" ]] && : >"$file" ;;
-  -X) rm -f "$file" ;;
+  -X) grep -qE -- " -j $chain( |$)" "$state/$prog-PREROUTING.rules" 2>/dev/null && exit 1; rm -f "$file" ;;
   *) exit 1 ;;
 esac
 MOCK_EOF
@@ -1064,7 +1299,7 @@ MOCK_EOF
   chmod +x "$_mock_dir/bin/iptables" "$_mock_dir/bin/ip6tables"
   # PREROUTING 预置外国无标记跳转 + 无关规则，清理时必须保留
   for _p in iptables ip6tables; do
-    printf '%s\n' '-A PREROUTING -p udp -j XND_HOP' '-A PREROUTING -p tcp --dport 22 -j ACCEPT' >"$_mock_dir/state/$_p-PREROUTING.rules"
+    printf '%s\n' '-A PREROUTING -p udp -j FOREIGN_HOP' '-A PREROUTING -p tcp --dport 22 -j ACCEPT' >"$_mock_dir/state/$_p-PREROUTING.rules"
   done
   build_hop_sh on 20000-30000 8443 >"$_mock_dir/hop.sh"
   MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop.sh" >/dev/null \
@@ -1083,11 +1318,20 @@ MOCK_EOF
   MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop-off.sh" >/dev/null \
     || die "self-test 失败：hop mock 清理"
   [[ ! -f "$_mock_dir/state/iptables-XND_HOP.rules" ]] || die "self-test 失败：hop mock 链未清理"
-  grep -qxF -- '-A PREROUTING -p udp -j XND_HOP' "$_mock_dir/state/iptables-PREROUTING.rules" \
+  grep -qxF -- '-A PREROUTING -p udp -j FOREIGN_HOP' "$_mock_dir/state/iptables-PREROUTING.rules" \
     || die "self-test 失败：hop 清理误删外国无标记跳转"
   grep -q 'dport 22' "$_mock_dir/state/iptables-PREROUTING.rules" \
     || die "self-test 失败：hop 清理误删无关规则"
+  # 外部未标记跳转引用脚本链：off 清理必须保留整链与规则（不 -F 他人转发）
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop.sh" >/dev/null \
+    || die "self-test 失败：hop mock 外部引用场景重建"
+  printf '%s\n' '-A PREROUTING -p udp -j XND_HOP' >>"$_mock_dir/state/iptables-PREROUTING.rules"
+  MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop-off.sh" >/dev/null 2>&1
+  grep -q 'REDIRECT --to-ports 8443' "$_mock_dir/state/iptables-XND_HOP.rules" \
+    || die "self-test 失败：hop 外部引用时未保留整链"
   # 外国同名链（有 REDIRECT 无标记）：on 必须拒绝且不删
+  grep -vxF -- '-A PREROUTING -p udp -j XND_HOP' "$_mock_dir/state/iptables-PREROUTING.rules" >"$_mock_dir/state/pre.tmp" || true
+  mv "$_mock_dir/state/pre.tmp" "$_mock_dir/state/iptables-PREROUTING.rules"
   printf '%s\n' '-A XND_HOP -p udp --dport 20000:30000 -j REDIRECT --to-ports 9999' >"$_mock_dir/state/iptables-XND_HOP.rules"
   if MOCK_STATE="$_mock_dir/state" PATH="$_mock_dir/bin:$PATH" bash "$_mock_dir/hop.sh" >/dev/null 2>&1; then
     die "self-test 失败：hop 外国同名链未拒绝"
@@ -1114,7 +1358,8 @@ MOCK_EOF
   fi
   # 静态断言：清理范围 / ACME pre-hook / 校验严格 / BBR 备份 / 失败恢复 / UFW 记录
   if grep -q "find /root /tm[p]" "$0"; then die "self-test 失败：cleanup 仍有通配扫描删除"; fi
-  grep -q 'install-xray-node.sh.\[0-9\]' "$0" || die "self-test 失败：cleanup 未限定本脚本副本"
+  if grep -q 'xray-node-backup-[*]' "$0"; then die "self-test 失败：cleanup 仍通配删备份目录"; fi
+  if grep -q 'install-xray-node.sh.\[0-9\][*]' "$0"; then die "self-test 失败：cleanup 仍通配删临时文件"; fi
   [[ "$(grep -c -- '--pre-hook "ufw allow 80/tcp' "$0")" -ge 3 ]] || die "self-test 失败：standalone 缺 pre-hook"
   grep -qE 'sha256.*\|\| die|die.*sha256' "$0" || die "self-test 失败：校验下载失败未 die"
   grep -q 'sha256sum -c' "$0" || die "self-test 失败：校验格式异常未 die"
@@ -1182,6 +1427,18 @@ MOCK_EOF
   if grep -q 'echo cubi[c]' "$0"; then die "self-test 失败：BBR 读取失败仍猜 cubic"; fi
   grep -q '_sc_cleanup' "$0" || die "self-test 失败：场景测试缺统一 trap 清理"
   grep -q -- '--max-time 5' "$0" || die "self-test 失败：场景测试 curl 缺超时"
+  grep -q 'INSTALL_OK=1' "$0" && grep -q 'ROLLBACK_DONE' "$0" && grep -q 'install_exit' "$0" || die "self-test 失败：die 可能绕过回滚（缺 EXIT 统一入口）"
+  grep -q "trap 'install_exit" "$0" || die "self-test 失败：未挂 EXIT trap 回滚"
+  grep -q '外部未标记规则引用，保留整链' "$0" || die "self-test 失败：hop 外部引用未保留整链"
+  grep -q 'ROLLBACK_FAILS' "$0" || die "self-test 失败：回滚失败未记清单"
+  grep -q 'cf-curl.cfg' "$0" || die "self-test 失败：CF token 未走配置文件"
+  if grep -q 'Authorization: Bearer $CF_API_TOK[E]N' "$0"; then die "self-test 失败：CF token 仍在 curl 命令行"; fi
+  grep -q 'cf-dns-before.json' "$0" && grep -q 'root-crontab.state' "$0" && grep -q 'cron-service.state' "$0" || die "self-test 失败：外部修改未记录"
+  grep -q '跳过 BBR 写入' "$0" || die "self-test 失败：BBR 原值读失败未跳过写入"
+  grep -q '不按端口推断删除' "$0" || die "self-test 失败：卸载 ufw 仍推断删规则"
+  grep -q '/run/systemd/system' "$0" || die "self-test 失败：linked-runtime 未恢复到 /run"
+  grep -q '_sc_rc' "$0" || die "self-test 失败：场景 dry-run 未查退出码"
+  grep -q '固定版本≠来源认证' "$0" || die "self-test 失败：acme 未明示非来源认证"
   log "self-test 静态断言通过（清理范围/pre-hook/校验/BBR/失败恢复/UFW 记录/限速沙箱/兼容性）"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1272,12 +1529,21 @@ backup_bbr_prev() { # 首次写 BBR 配置前保存原拥塞控制/qdisc，卸�
      && [[ "$(head -1 /etc/sysctl.d/99-xray-node-bbr.conf)" != "# x-nd managed" ]]; then
     cp -a /etc/sysctl.d/99-xray-node-bbr.conf /etc/xray-node/bbr-conf-orig.txt
   fi
-  [[ -f /etc/xray-node/bbr-prev.txt ]] && return 0
-  # 读取失败记录空值（不猜 cubic/fq_codel），恢复时空值跳过不覆盖真实状态
+  if [[ -f /etc/xray-node/bbr-prev.txt ]]; then
+    # 已有记录但值为空（上次读取失败）同样视为无可靠原值
+    grep -qE '^tcp_congestion_control=.+' /etc/xray-node/bbr-prev.txt \
+      && grep -qE '^default_qdisc=.+' /etc/xray-node/bbr-prev.txt && return 0
+    return 1
+  fi
+  # 读取失败记录空值（不猜 cubic/fq_codel）并返回失败，调用方跳过 BBR 写入
+  local _cc _qd
+  _cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  _qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
   {
-    echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-    echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+    echo "tcp_congestion_control=$_cc"
+    echo "default_qdisc=$_qd"
   } >/etc/xray-node/bbr-prev.txt
+  [[ -n "$_cc" && -n "$_qd" ]]
 }
 restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无标记无备份的用户文件不删
   if [[ -f /etc/xray-node/bbr-conf-orig.txt ]]; then
@@ -1306,13 +1572,16 @@ restore_bbr_prev() { # 删除脚本 BBR 配置并按记录恢复；无标记无�
 }
 do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
-  backup_bbr_prev
+  if ! backup_bbr_prev; then
+    warn "无法取得 BBR 原始参数，跳过 BBR 写入（无可靠原值不修改系统参数）"
+    return 0
+  fi
   cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
 # x-nd managed
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
-  sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || true
+  sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || warn "BBR 配置已写但 sysctl -p 生效失败"
   log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
 }
 do_uninstall() {
@@ -1341,17 +1610,8 @@ do_uninstall() {
       while read -r rule; do
         [[ -n "$rule" ]] && ufw delete allow "$rule" >/dev/null 2>&1 || true
       done </etc/xray-node/ufw-rules.txt
-    elif [[ -f /etc/xray-node/config.json ]] && command -v python3 >/dev/null; then
-      python3 - <<'PYEOF' | while read -r rule; do ufw delete allow "$rule" >/dev/null 2>&1 || true; done
-import json
-try:
-    cfg = json.load(open("/etc/xray-node/config.json"))
-    for ib in cfg.get("inbounds", []):
-        proto = "udp" if ib.get("protocol") == "hysteria" else "tcp"
-        print(f"{ib['port']}/{proto}")
-except Exception:
-    pass
-PYEOF
+    else
+      warn "无 ufw-rules.txt 记录，无法证明规则由脚本创建，保留现有 ufw 规则不按端口推断删除"
     fi
     rm -f /etc/xray-node/ufw-ports-pending.txt
     log "ufw 放行规则已清理（仅脚本新建；pending 参考清单不删规则）"
@@ -1745,6 +2005,11 @@ command -v ss >/dev/null || apt-get install -y iproute2 >/dev/null
 
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
+INSTALL_STARTED=1
+trap 'install_exit $?' EXIT
+trap 'ERR_LINE=$LINENO' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
 OLD_SERVICE_STOPPED=0
 ROLLBACK_DIR="$TMPDIR_WORK/rollback"
 # 回滚四类快照：文件 / 服务状态(enabled+active) / 系统参数(BBR运行值) / 防火墙(ufw+hop链)；
@@ -1770,7 +2035,8 @@ for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" 
           "$INSTALL_DIR/geoip.dat" "$INSTALL_DIR/geosite.dat" \
           /etc/sysctl.d/99-xray-node-bbr.conf \
           /etc/systemd/system/xray-node.service /etc/systemd/system/xray-node-sub.service \
-          /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml; do
+          /etc/systemd/system/xray-node-hop.service /usr/x-nd-summary.txt /usr/x-nd-clash.yaml \
+          /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-xnd; do
   _rb_add "$_f"
 done
 # acme.sh 整目录快照（账户/全局状态/证书全含）；备份失败停安装，不只记清单
@@ -1800,109 +2066,15 @@ for _ipt in iptables ip6tables; do
     fi
   done
 done
+# 外部修改记录：root crontab（acme cron）与 cron 服务原状态；xnd-sub 用户为资产保留不回滚
+if command -v crontab >/dev/null && crontab -l >"$ROLLBACK_DIR/root-crontab" 2>/dev/null; then
+  echo existed >"$ROLLBACK_DIR/root-crontab.state"
+else
+  : >"$ROLLBACK_DIR/root-crontab"; echo absent >"$ROLLBACK_DIR/root-crontab.state"
+fi
+printf '%s %s\n' "$(systemctl is-enabled cron 2>/dev/null || echo not-found)" \
+  "$(systemctl is-active cron 2>/dev/null || echo inactive)" >"$ROLLBACK_DIR/cron-service.state"
 [[ "$EXISTING" == 1 ]] && log "已备份旧状态快照到临时目录（失败自动回滚，成功自动清理）"
-
-_rb_safe_path() { # 回滚删除白名单：非空且只允许脚本自有范围
-  [[ -n "$1" ]] || return 1
-  case "$1" in
-    "$CONFIG_DIR"/*|"$CERT_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
-    /etc/systemd/system/xray-node*.service|/etc/sysctl.d/99-xray-node-bbr.conf) return 0 ;;
-    /usr/x-nd-*|/root/.acme.sh|/root/.acme.sh/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-_rb_remove() { # $1=路径，白名单外跳过并 warn；rm -rf 仅目录
-  if ! _rb_safe_path "$1"; then warn "回滚跳过白名单外路径: ${1:-<空>}"; return 0; fi
-  if [[ -d "$1" && ! -L "$1" ]]; then rm -rf -- "$1"; else rm -f -- "$1"; fi
-}
-on_install_error() {
-  warn "脚本在第 $1 行出错，已停止"
-  if [[ -f "$ROLLBACK_DIR/manifest" ]]; then
-    warn "回滚到安装前状态快照（文件/服务/系统参数/防火墙）"
-    # 先保存本次 ufw 新建清单（manifest 恢复会覆盖/删除 ufw-rules.txt，之后就读不到了）
-    [[ -f "$CONFIG_DIR/ufw-rules.txt" ]] && cp -f "$CONFIG_DIR/ufw-rules.txt" "$ROLLBACK_DIR/ufw-new-rules" 2>/dev/null || : >"$ROLLBACK_DIR/ufw-new-rules"
-    while IFS='|' read -r _ex _mode _idx _orig; do
-      if [[ "$_ex" == 1 ]]; then
-        _rb_safe_path "$_orig" || { warn "回滚跳过白名单外路径: ${_orig:-<空>}"; continue; }; mkdir -p "$(dirname "$_orig")" && _rb_remove "$_orig" && cp -a "$ROLLBACK_DIR/$_idx" "$_orig" && chmod "$_mode" "$_orig" || true
-      else
-        _rb_remove "$_orig"
-      fi
-    done <"$ROLLBACK_DIR/manifest"
-    # 系统参数：恢复 BBR 运行值（不只配置文件）
-    if [[ -f "$ROLLBACK_DIR/sysparams" ]]; then
-      _cc="$(sed -n 's/^tcp_congestion_control=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
-      _qd="$(sed -n 's/^default_qdisc=//p' "$ROLLBACK_DIR/sysparams" | head -1)"
-      if [[ -n "$_cc" ]]; then sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true; else warn "回滚：原拥塞控制未取得，跳过恢复不猜值"; fi
-      if [[ -n "$_qd" ]]; then sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true; else warn "回滚：原 qdisc 未取得，跳过恢复不猜值"; fi
-    fi
-    # 防火墙：删本次新建 ufw 规则（当前记录中不在安装前清单里的）
-    if command -v ufw >/dev/null && [[ -f "$ROLLBACK_DIR/ufw-new-rules" ]]; then
-      while read -r _rule; do
-        [[ -n "$_rule" ]] || continue
-        grep -qx "$_rule" "$ROLLBACK_DIR/ufw-before" 2>/dev/null || ufw delete allow "$_rule" >/dev/null 2>&1 || true
-      done <"$ROLLBACK_DIR/ufw-new-rules"
-    fi
-    # 防火墙：hop 链恢复旧状态（无旧链删链，有旧链按保存规则重建）
-    for _ipt in iptables ip6tables; do
-      command -v "$_ipt" >/dev/null || continue
-      for _hop_chain in XND_HOP XRAY_NODE_HOP; do
-        clean_hop_chain "$_ipt" "$_hop_chain" || warn "回滚：$_ipt 链 $_hop_chain 非 x-nd 所有，保留不删"
-        # 旧链快照仅在链当前不存在时重建（外国链未被动过则不重复恢复）
-        if [[ -s "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" ]] && ! "$_ipt" -t nat -S "$_hop_chain" >/dev/null 2>&1; then
-          "$_ipt" -t nat -N "$_hop_chain" 2>/dev/null || true
-          # iptables-restore 解析保存格式，带引号 --comment 不拆错；PREROUTING 跳转已存在则跳过防重复
-          { echo "*nat"
-            grep -E "^-A $_hop_chain " "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" || true
-            while read -r _pre_line; do
-              "$_ipt" -t nat -S PREROUTING 2>/dev/null | grep -qxF -- "$_pre_line" || echo "$_pre_line"
-            done < <(grep -E "^-A PREROUTING .* -j $_hop_chain( |\$)" "$ROLLBACK_DIR/hop-before-$_ipt-$_hop_chain" || true)
-            echo "COMMIT"; } | "${_ipt}-restore" --noflush 2>/dev/null || true
-        fi
-      done
-    done
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    while IFS=$'\t' read -r _svc _enabled _active _fragment; do
-      # 只处理脚本自有 unit 名，not-found 清理不碰其他 unit
-      case "$_svc" in xray-node|xray-node-sub|xray-node-hop) ;; *) continue ;; esac
-      case "$_enabled" in
-        enabled) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl enable "$_svc" >/dev/null 2>&1 || true ;;
-        disabled) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
-        masked|masked-runtime) systemctl mask "$_svc" >/dev/null 2>&1 || true ;;
-        enabled-runtime) systemctl unmask "$_svc" >/dev/null 2>&1 || true; systemctl enable --runtime "$_svc" >/dev/null 2>&1 || true ;;
-        linked|linked-runtime)
-          # linked: unit 是指向 FragmentPath 的链接，按记录重建；fragment 不可用不强行
-          systemctl unmask "$_svc" >/dev/null 2>&1 || true
-          if [[ -n "${_fragment:-}" && -f "$_fragment" && "$_fragment" != "/etc/systemd/system/$_svc.service" ]]; then
-            ln -sf "$_fragment" "/etc/systemd/system/$_svc.service" 2>/dev/null || true
-            systemctl daemon-reload >/dev/null 2>&1 || true
-          else
-            warn "回滚：服务 $_svc 原为 $_enabled 但 FragmentPath 不可用（${_fragment:-空}），链接关系未恢复"
-          fi ;;
-        not-found) systemctl disable "$_svc" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/multi-user.target.wants/$_svc.service" "/etc/systemd/system/$_svc.service" ;;
-        *) systemctl disable "$_svc" >/dev/null 2>&1 || true ;;
-      esac
-      case "$_active" in
-        active) systemctl restart "$_svc" >/dev/null 2>&1 || true ;;
-        inactive) systemctl stop "$_svc" >/dev/null 2>&1 || true ;;
-        failed) # failed 本身无法还原（失败原因/计数不可重建），按 stop 处理并清失败标记
-          systemctl stop "$_svc" >/dev/null 2>&1 || true; systemctl reset-failed "$_svc" >/dev/null 2>&1 || true ;;
-      esac
-    done <"$ROLLBACK_DIR/services"
-    if [[ "${EXISTING:-0}" == 1 ]]; then
-      if systemctl is-active --quiet xray-node; then
-        warn "已回滚，旧服务恢复运行；修复问题后重跑脚本完成安装"
-      else
-        warn "已回滚文件但旧服务未能恢复，查 journalctl -u xray-node；修复后重跑脚本"
-      fi
-    else
-      warn "已回滚到安装前状态；修复问题后重跑脚本"
-    fi
-  else
-    warn "已完成步骤不会自动回滚，修复后直接重跑即可"
-  fi
-}
-trap 'rm -rf "$TMPDIR_WORK"' EXIT
-trap 'on_install_error $LINENO' ERR
 
 # ---------- 系统准备 ----------
 log "安装依赖"
@@ -1948,10 +2120,13 @@ PUBLIC_IP="${PUBLIC_IP:-未知}"
 
 # ---------- Cloudflare DNS：节点灰云 A 记录（IP 模式整块跳过，残留 token 不触发） ----------
 if [[ "$IP_MODE" == 0 && -n "${CF_API_TOKEN:-}" ]]; then
+  # token 从第一次请求就走 600 临时配置文件，不进 curl 命令行（进程列表可见）；EXIT trap 删临时目录
+  _cfg="$TMPDIR_WORK/cf-curl.cfg"
+  ( umask 077; printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' \
+      "$CF_API_TOKEN" >"$_cfg" ); chmod 600 "$_cfg"
   _zone_name="$DOMAIN" _zone_resp=""
   while [[ "$_zone_name" == *.* ]]; do
-    _zone_resp="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 \
-      -H "Authorization: Bearer $CF_API_TOKEN" \
+    _zone_resp="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -K "$_cfg" \
       "https://api.cloudflare.com/client/v4/zones?name=$_zone_name" || true)"
     grep -q '"id"' <<<"$_zone_resp" && break
     _zone_name="${_zone_name#*.}"
@@ -1960,14 +2135,15 @@ if [[ "$IP_MODE" == 0 && -n "${CF_API_TOKEN:-}" ]]; then
   CF_ZONE_ID="${CF_ZONE_ID:-$(jq -r '.result[0].id // empty' <<<"$_zone_resp" 2>/dev/null || true)}"
   [[ -n "$CF_ZONE_ID" ]] || die "查不到 Zone ID，检查 token 的 Zone Read 权限与域名"
   log "Zone ID 自动查询: $CF_ZONE_ID"
-  _cfg="$TMPDIR_WORK/cf-curl.cfg"
-  printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' \
-    "$CF_API_TOKEN" >"$_cfg"; chmod 600 "$_cfg"
   log "创建/更新 A 记录 $NODE_HOST -> $PUBLIC_IP（灰云）"
   _existing_resp="$(curl -sS --connect-timeout 15 --max-time 60 -K "$_cfg" \
     "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records?type=A&name=$NODE_HOST" || true)"
   jq -e . >/dev/null 2>&1 <<<"$_existing_resp" || warn "查 A 记录返回非 JSON：${_existing_resp:0:200}"
   _existing_id="$(jq -r '.result[0].id // empty' <<<"$_existing_resp" 2>/dev/null || true)"
+  # 改前保存 A 记录原内容到回滚快照，失败时恢复原记录/删除新建
+  jq -n --arg zone "$CF_ZONE_ID" --argjson resp "${_existing_resp:-null}" \
+    '{zone_id:$zone, record:($resp.result[0] // null), created_id:null}' \
+    >"$ROLLBACK_DIR/cf-dns-before.json" 2>/dev/null || true
   if [[ "$(jq -r '.success // false' <<<"$_existing_resp" 2>/dev/null)" != true ]]; then
     warn "查 A 记录失败：$(jq -r '.errors[0].message // "未知错误"' <<<"$_existing_resp" 2>/dev/null)（检查 token 的 DNS 编辑权限），继续"
   fi
@@ -1978,9 +2154,17 @@ if [[ "$IP_MODE" == 0 && -n "${CF_API_TOKEN:-}" ]]; then
       "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records/$_existing_id" \
       | jq -e '.success' >/dev/null || warn "A 记录更新失败（可能与现有 CNAME 冲突），继续"
   else
-    curl -sS --connect-timeout 15 --max-time 60 -K "$_cfg" -X POST --data @"$TMPDIR_WORK/dns.json" \
-      "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records" \
-      | jq -e '.success' >/dev/null || warn "A 记录创建失败（可能与现有 CNAME 冲突），继续"
+    _create_resp="$(curl -sS --connect-timeout 15 --max-time 60 -K "$_cfg" -X POST --data @"$TMPDIR_WORK/dns.json" \
+      "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/dns_records" || true)"
+    if jq -e '.success' >/dev/null 2>&1 <<<"$_create_resp"; then
+      _created_id="$(jq -r '.result.id // empty' <<<"$_create_resp")"
+      [[ -n "$_created_id" && -f "$ROLLBACK_DIR/cf-dns-before.json" ]] && \
+        jq --arg id "$_created_id" '.created_id=$id' "$ROLLBACK_DIR/cf-dns-before.json" \
+          >"$ROLLBACK_DIR/cf-dns-before.json.tmp" 2>/dev/null \
+        && mv "$ROLLBACK_DIR/cf-dns-before.json.tmp" "$ROLLBACK_DIR/cf-dns-before.json" || true
+    else
+      warn "A 记录创建失败（可能与现有 CNAME 冲突），继续"
+    fi
   fi
 fi
 
@@ -1989,14 +2173,14 @@ mkdir -p "$CERT_DIR"
 HY2_INSECURE=0
 install_acme() {
   if [[ ! -x /root/.acme.sh/acme.sh ]]; then
-    # 固定版本 + 官方来源，不再 curl|sh 拉最新；官方无 .sha256 文件，记录下载包实际哈希备查
+    # 固定版本 + 官方来源，不再 curl|sh 拉最新；注意：固定版本≠来源认证，下载后哈希只是记录、无独立可信预期值比对
     local _acme_url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_VERSION.tar.gz"
     local _acme_tmp; _acme_tmp="$(mktemp -d)"
     log "安装 acme.sh $ACME_VERSION（来源 $_acme_url）"
     curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$_acme_tmp/acme.tar.gz" "$_acme_url" \
       || { rm -rf "$_acme_tmp"; die "acme.sh $ACME_VERSION 下载失败：$_acme_url"; }
     [[ -s "$_acme_tmp/acme.tar.gz" ]] || { rm -rf "$_acme_tmp"; die "acme.sh 下载包为空"; }
-    log "acme.sh 下载包 sha256: $(sha256sum "$_acme_tmp/acme.tar.gz" | awk '{print $1}')"
+    log "acme.sh 下载包 sha256（仅记录，非独立来源认证）: $(sha256sum "$_acme_tmp/acme.tar.gz" | awk '{print $1}')"
     tar -tzf "$_acme_tmp/acme.tar.gz" | grep -q "acme.sh-$ACME_VERSION/acme.sh" \
       || { rm -rf "$_acme_tmp"; die "acme.sh 下载包结构异常（缺 acme.sh-$ACME_VERSION/acme.sh）"; }
     tar -xzf "$_acme_tmp/acme.tar.gz" -C "$_acme_tmp" \
@@ -2119,14 +2303,17 @@ if [[ "${BBR_MODE:-on}" == off && -f /etc/sysctl.d/99-xray-node-bbr.conf ]]; the
   log "BBR_MODE=off：已移除之前脚本留下的 BBR 配置"
 fi
 if [[ "${BBR_MODE:-on}" == on ]]; then
-  backup_bbr_prev
-  cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
+  if backup_bbr_prev; then
+    cat >/etc/sysctl.d/99-xray-node-bbr.conf <<'SYSCTL_EOF'
 # x-nd managed
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
-  sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || true
-  log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+    sysctl -p /etc/sysctl.d/99-xray-node-bbr.conf >/dev/null 2>&1 || warn "BBR 配置已写但 sysctl -p 生效失败"
+    log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+  else
+    warn "无法取得 BBR 原始参数，跳过 BBR 写入继续安装（无可靠原值不修改系统参数）"
+  fi
 fi
 
 # ---------- 安装 Xray-core（官方 release） ----------
@@ -2514,4 +2701,5 @@ fi
 [[ "$SUB_MODE" == on ]] && _fw_hint="$_fw_hint 和订阅 TCP $SUB_PORT"
 warn "云安全组记得放行 $_fw_hint；节点域名保持灰云（DNS only）"
 
+INSTALL_OK=1
 cleanup_residuals
