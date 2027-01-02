@@ -17,12 +17,11 @@
 #   sudo bash install-xray-node.sh --dry-run  # 只打印计划
 #   bash install-xray-node.sh --self-test     # 本地自检（需 jq）
 # 无人值守示例：
-#   DOMAIN=example.com NODE_SUB=node CF_API_TOKEN=xxx ASSUME_YES=1 \
+#   DOMAIN=example.com CF_API_TOKEN=xxx ASSUME_YES=1 \
 #   sudo -E bash install-xray-node.sh
 #
 # 环境变量：
 #   DOMAIN        根域名（回车/不填 = 用公网 IP 直连，自动申请 IP 证书）
-#   NODE_SUB      节点子域名前缀（回车随机生成）
 #   NODE_MODE     both | xhttp | hy2，默认 both（菜单可选单节点）
 #   XHTTP_PORT    XHTTP 端口（TCP），默认 443
 #   HY2_PORT      Hy2 端口（UDP），默认与 XHTTP 同端口；填别的就是双端口
@@ -54,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.28"
+SCRIPT_VERSION="0.9.29"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -167,8 +166,16 @@ check_config_dirs_not_symlink() { # CONFIG_DIR/CERT_DIR 为符号链接时 fail-
   done
   return 0
 }
+check_sub_files_not_symlink() { # 订阅/证书文件为符号链接时 fail-closed：chown/chmod 会跟随改目标文件，拒绝继续
+  local _f
+  for _f in "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env" "$CERT_DIR/key.pem" "$CERT_DIR/fullchain.pem"; do
+    [[ -L "$_f" ]] && die "$_f 是符号链接（指向 $(readlink "$_f" 2>/dev/null || echo 未知)），拒绝继续以免权限修改误伤目标文件；请改为真实文件后重跑"
+  done
+  return 0
+}
 apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary/config 仍 600 root
   check_config_dirs_not_symlink
+  check_sub_files_not_symlink
   if [[ "${SUB_MODE:-on}" == off ]]; then
     # 关短链完整回收：不建用户；订阅凭据文件与私钥收回 root:root 600，
     # 配置/证书目录收回 root:root 700，xnd-sub 不再能读旧订阅凭据
@@ -197,8 +204,10 @@ apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary
 # （is-enabled），不只看 unit 文件存在：SUB_MODE=off 只停用不删 unit，文件仍在；
 # 未启用（含 disabled/masked/不存在）时 key 维持 root:root 600，绝不重新开放 640。
 # 只重启实际存在且运行中的脚本订阅服务，用户同名服务（无 x-nd 标记）不碰。
+# xray-node 同理：首次安装 --install-cert 时 unit 尚未写入，未运行就跳过重启
+# （否则 restart 报 unit not found，acme 误判证书安装失败整单回滚）；在跑则重启失败才退出。
 build_reload_cmd() {
-  printf '%s' "if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-enabled --quiet xray-node-sub && id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chown root:root $CERT_DIR/key.pem && chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
+  printf '%s' "if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-enabled --quiet xray-node-sub && id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chown root:root $CERT_DIR/key.pem && chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; if systemctl is-active --quiet xray-node; then systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; fi; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
 }
 xnode_is_ours() { # $1=路径；脚本生成的 xnode 带标记（旧版以运维快捷命令注释识别，升级不误备份自有文件）
   [[ -f "$1" ]] && grep -qE '^# x-nd managed|^# x-nd 运维快捷命令' "$1"
@@ -1099,6 +1108,15 @@ clean_hop_chain() { # $1=iptables命令 $2=链名；不存在/已清理0，清�
   "$1" -t nat -X "$2" >/dev/null 2>&1 || return 1
   return 0
 }
+hop_chain_evidence() { # 无 iptables 时判断旧跳跃链是否可能残留：快照记录/旧 hop.sh 为 on/hop 服务仍启用，任一成立即有证据
+  local _f
+  for _f in "${ROLLBACK_DIR:-/nonexistent}"/hop-before-*; do
+    [[ -s "$_f" ]] && return 0
+  done
+  [[ -f "$INSTALL_DIR/hop.sh" ]] && grep -q '^HOP_MODE=on' "$INSTALL_DIR/hop.sh" && return 0
+  systemctl is-enabled --quiet xray-node-hop 2>/dev/null && return 0
+  return 1
+}
 build_hop_sh() { # $1=on/off $2=range $3=hy2_port
   cat <<HOP_HEAD_EOF
 #!/usr/bin/env bash
@@ -1149,7 +1167,10 @@ _clean_chain() { # $1=链名；不存在/已清理0，清理失败1，外部引�
   return 0
 }
 if ! command -v iptables >/dev/null; then
-  echo "[x] 未找到 iptables，端口跳跃规则无法建立/清理（不静默报成功）" >&2; exit 1
+  if [[ "$HOP_MODE" == off ]]; then
+    echo "[!] 未找到 iptables，跳过端口跳跃清理（安装流程已按旧链证据把关：有旧链残留证据时不会走到这里）" >&2; exit 0
+  fi
+  echo "[x] 未找到 iptables，端口跳跃规则无法建立（不静默报成功）" >&2; exit 1
 fi
 command -v ip6tables >/dev/null || echo "[!] 未找到 ip6tables：IPv6 跳跃规则未生效（仅 IPv4），依赖 IPv6 入站时请安装 ip6tables" >&2
 for IPT in iptables ip6tables; do
@@ -1873,8 +1894,30 @@ MOCK_EOF
     || die "self-test 失败：hop 空链半成品未清理"
   [[ ! -f "$_mock_dir/state/iptables-XND_HOP.rules" ]] \
     || die "self-test 失败：hop 空链半成品残留"
+  # 跳跃 off 且无 iptables：hop.sh 跳过警告不失败；on 仍必须失败
+  mkdir -p "$_mock_dir/empty-bin"
+  PATH="$_mock_dir/empty-bin" "$(command -v bash)" "$_mock_dir/hop-off.sh" >/dev/null 2>&1 \
+    || die "self-test 失败：hop off 无 iptables 应跳过不失败"
+  if PATH="$_mock_dir/empty-bin" "$(command -v bash)" "$_mock_dir/hop.sh" >/dev/null 2>&1; then
+    die "self-test 失败：hop on 无 iptables 应失败"
+  fi
+  # 旧链证据判断：旧 hop.sh 为 on 或快照有链记录才算有证据（有证据+无 iptables 安装流程 die）
+  mkdir -p "$_mock_dir/evidence/install" "$_mock_dir/evidence/rollback" "$_mock_dir/evidence/bin"
+  printf '#!/bin/sh\nexit 1\n' >"$_mock_dir/evidence/bin/systemctl"; chmod +x "$_mock_dir/evidence/bin/systemctl"
+  printf 'HOP_MODE=off\n' >"$_mock_dir/evidence/install/hop.sh"
+  : >"$_mock_dir/evidence/rollback/hop-before-iptables-XND_HOP"
+  if ( PATH="$_mock_dir/evidence/bin:$PATH" INSTALL_DIR="$_mock_dir/evidence/install" ROLLBACK_DIR="$_mock_dir/evidence/rollback" hop_chain_evidence ); then
+    die "self-test 失败：无旧链时 hop_chain_evidence 应为假"
+  fi
+  printf 'HOP_MODE=on\n' >"$_mock_dir/evidence/install/hop.sh"
+  ( PATH="$_mock_dir/evidence/bin:$PATH" INSTALL_DIR="$_mock_dir/evidence/install" ROLLBACK_DIR="$_mock_dir/evidence/rollback" hop_chain_evidence ) \
+    || die "self-test 失败：旧 hop.sh 为 on 时应判定有旧链证据"
+  printf 'HOP_MODE=off\n' >"$_mock_dir/evidence/install/hop.sh"
+  echo '-N XND_HOP' >"$_mock_dir/evidence/rollback/hop-before-iptables-XND_HOP"
+  ( PATH="$_mock_dir/evidence/bin:$PATH" INSTALL_DIR="$_mock_dir/evidence/install" ROLLBACK_DIR="$_mock_dir/evidence/rollback" hop_chain_evidence ) \
+    || die "self-test 失败：快照有链记录时应判定有旧链证据"
   rm -rf "$_mock_dir"
-  log "self-test hop iptables mock 通过（创建/幂等/只删标记/外国链保留）"
+  log "self-test hop iptables mock 通过（创建/幂等/只删标记/外国链保留/off无iptables跳过）"
   _xray_bin=""
   [[ -x /usr/local/xray-node/xray ]] && _xray_bin=/usr/local/xray-node/xray
   [[ -z "$_xray_bin" ]] && _xray_bin="$(command -v xray || true)"
@@ -2150,6 +2193,24 @@ MOCK_EOF
   [[ "$(stat -c %a "$_ltest/real-etc")" == 751 && "$(stat -c %a "$_ltest/real-cert")" == 751 ]] \
     || die "self-test 失败：符号链接目录目标权限被跟随修改"
   rm -rf "$_ltest"
+  # 订阅/证书文件级符号链接 fail-closed：sub.txt/key.pem 为链接时拒绝且目标内容/权限不变
+  _ftest="$(mktemp -d)"; mkdir -p "$_ftest/etc" "$_ftest/cert"
+  echo user-secret >"$_ftest/target.txt"; chmod 644 "$_ftest/target.txt"
+  ln -s "$_ftest/target.txt" "$_ftest/etc/sub.txt"
+  if ( SUB_MODE=off CONFIG_DIR="$_ftest/etc" CERT_DIR="$_ftest/cert" apply_sub_perms ) >/dev/null 2>&1; then
+    die "self-test 失败：sub.txt 符号链接未 fail-closed"
+  fi
+  [[ "$(cat "$_ftest/target.txt")" == user-secret && "$(stat -c %a "$_ftest/target.txt")" == 644 ]] \
+    || die "self-test 失败：sub.txt 链接目标被跟随修改"
+  rm -f "$_ftest/etc/sub.txt"
+  echo user-key >"$_ftest/target-key.pem"; chmod 644 "$_ftest/target-key.pem"
+  ln -s "$_ftest/target-key.pem" "$_ftest/cert/key.pem"
+  if ( SUB_MODE=off CONFIG_DIR="$_ftest/etc" CERT_DIR="$_ftest/cert" apply_sub_perms ) >/dev/null 2>&1; then
+    die "self-test 失败：key.pem 符号链接未 fail-closed"
+  fi
+  [[ "$(cat "$_ftest/target-key.pem")" == user-key && "$(stat -c %a "$_ftest/target-key.pem")" == 644 ]] \
+    || die "self-test 失败：key.pem 链接目标被跟随修改"
+  rm -rf "$_ftest"
   # 目录元数据回滚：CONFIG_DIR/CERT_DIR 属主属组权限经 EXIT 回滚恢复到安装前
   _dtest="$(mktemp -d)"; mkdir -p "$_dtest/etc" "$_dtest/etc/cert" "$_dtest/work/rollback" "$_dtest/bin"
   printf '#!/bin/sh\nexit 0\n' >"$_dtest/bin/systemctl"; chmod +x "$_dtest/bin/systemctl"
@@ -2179,8 +2240,8 @@ MOCK_EOF
   printf '# x-nd managed\n[Service]\n' >"$_rtest/units/xray-node-sub.service"
   echo key >"$_rtest/cert/key.pem"; chmod 600 "$_rtest/cert/key.pem"
   # systemctl 打桩：is-enabled 按 $_rtest/enabled 文件决定，restart 记录调用
-  printf '#!/bin/sh\ncase "$1" in is-enabled) [ -f "%s/enabled" ];; is-active) [ -f "%s/enabled" ];; restart) echo "$2" >>"%s/restarts";; esac\n' \
-    "$_rtest" "$_rtest" "$_rtest" >"$_rtest/bin/systemctl"
+  printf '#!/bin/sh\ncase "$1" in is-enabled) [ -f "%s/enabled" ];; is-active) [ -f "%s/enabled" ];; restart) echo "$2" >>"%s/restarts"; if [ -f "%s/restart-fail" ]; then echo "Failed to restart $2.service: Unit $2.service not found." >&2; exit 1; fi;; esac\n' \
+    "$_rtest" "$_rtest" "$_rtest" "$_rtest" >"$_rtest/bin/systemctl"
   printf '#!/bin/sh\nexit 0\n' >"$_rtest/bin/id"
   printf '#!/bin/sh\necho "$@" >>"%s/chgrp-calls"\n' "$_rtest" >"$_rtest/bin/chgrp"
   printf '#!/bin/sh\necho "$@" >>"%s/chown-calls"\n' "$_rtest" >"$_rtest/bin/chown"
@@ -2188,8 +2249,14 @@ MOCK_EOF
   _rcmd="$(UNIT_DIR="$_rtest/units" CERT_DIR="$_rtest/cert" build_reload_cmd)"
   grep -q 'is-enabled --quiet xray-node-sub' <<<"$_rcmd" \
     || die "self-test 失败：续期回调未以订阅服务启用状态授权私钥组读"
+  # 首次安装场景：xray-node unit 还不存在（未运行）且 restart 会报 unit not found，
+  # 回调必须跳过重启不失败，否则 acme 误判证书安装失败整单回滚
+  : >"$_rtest/restart-fail"
   PATH="$_rtest/bin:$PATH" bash -c "$_rcmd" >/dev/null 2>&1 \
-    || die "self-test 失败：关订阅续期回调执行失败"
+    || die "self-test 失败：xray-node 未运行时续期回调不应失败（unit not found 被误判）"
+  [[ ! -s "$_rtest/restarts" ]] \
+    || die "self-test 失败：xray-node 未运行时续期回调仍执行 restart"
+  rm -f "$_rtest/restart-fail"
   [[ "$(stat -c %a "$_rtest/cert/key.pem")" == 600 ]] \
     || die "self-test 失败：关订阅后续期回调重新开放私钥 640"
   [[ ! -s "$_rtest/chgrp-calls" ]] \
@@ -2206,6 +2273,13 @@ MOCK_EOF
     || die "self-test 失败：启用订阅续期回调未恢复私钥 640"
   grep -q 'xray-node-sub' "$_rtest/restarts" \
     || die "self-test 失败：启用订阅续期回调未重启订阅服务"
+  grep -qx 'xray-node' "$_rtest/restarts" \
+    || die "self-test 失败：xray-node 在跑时续期回调未重启节点服务"
+  # 在跑但重启失败：回调必须退出非零明示，不能静默
+  : >"$_rtest/restart-fail"
+  if PATH="$_rtest/bin:$PATH" bash -c "$_rcmd" >/dev/null 2>&1; then
+    die "self-test 失败：xray-node 在跑重启失败时续期回调应退出非零"
+  fi
   rm -rf "$_rtest"
   log "self-test 回滚行为测试通过（普通模式函数定义 + die 故障注入真恢复 + 失败保留快照/BBR备份/unit状态）"
   # 静态断言：先剔除断言行本身再 grep，防字符串只出现在断言里假阳性
@@ -2329,6 +2403,10 @@ MOCK_EOF
   grep -q 'check_config_dirs_not_symlink' "$_self_src" || die "self-test 失败：CONFIG_DIR/CERT_DIR 符号链接未 fail-closed"
   grep -q '已变为非 x-nd 所有的用户命令，拒绝覆盖' "$_self_src" || die "self-test 失败：已有 xnode 备份时仍可能覆盖用户新命令"
   grep -q '无独立签名认证' "$_self_src" || die "self-test 失败：供应链校验边界未明示"
+  grep -q 'is-active --quiet xray-node; then systemctl restart xray-node' "$_self_src" || die "self-test 失败：续期回调未运行 xray-node 仍无条件 restart"
+  grep -q 'hop_chain_evidence' "$_self_src" && grep -q '无 XND_HOP/XRAY_NODE_HOP 旧链记录，跳过端口跳跃清理' "$_self_src" || die "self-test 失败：hop off 无 iptables 仍 die"
+  grep -q 'check_sub_files_not_symlink' "$_self_src" || die "self-test 失败：订阅文件符号链接未 fail-closed"
+  if grep -q 'NODE_SUB' "$_self_src"; then die "self-test 失败：NODE_SUB 注释残留（脚本不读）"; fi
   _fn_line="$(grep -n '^on_install_error()' "$_self_src" | cut -d: -f1)"
   _warp_line="$(grep -n 'SELF_TEST_WARP" == 1' "$_self_src" | head -1 | cut -d: -f1)"
   [[ -n "$_fn_line" && -n "$_warp_line" && "$_fn_line" -lt "$_warp_line" ]] \
@@ -3501,6 +3579,7 @@ if [[ "$HY2_HOPPING" == on ]]; then
     | awk -v lo="${HY2_HOP_RANGE%-*}" -v hi="${HY2_HOP_RANGE#*-}" '$1>=lo && $1<=hi' | tr '\n' ' ')"
   [[ -z "${_hop_conflicts// }" ]] || die "跳跃范围 $HY2_HOP_RANGE 内已有 UDP 服务监听（端口: $_hop_conflicts），整段转发会劫持其流量，换范围或停掉占用程序后重跑"
 fi
+_hop_prev_evidence=0; hop_chain_evidence && _hop_prev_evidence=1 # 覆盖 hop.sh 前先记旧跳跃状态
 build_hop_sh "$HY2_HOPPING" "${HY2_HOP_RANGE:-}" "$HY2_PORT" >"$INSTALL_DIR/hop.sh"
 chmod 755 "$INSTALL_DIR/hop.sh"
 backup_unit_orig xray-node-hop.service
@@ -3519,7 +3598,13 @@ if [[ "$HY2_HOPPING" == on ]]; then
   fi
   log "Hy2 端口跳跃已开启：UDP $HY2_HOP_RANGE → $HY2_PORT（重启自动恢复）"
 else
-  "$INSTALL_DIR/hop.sh" || die "关闭端口跳跃清理失败，旧 NAT 规则可能残留，已停止（不禁用 hop 服务掩盖残留）"
+  if command -v iptables >/dev/null; then
+    "$INSTALL_DIR/hop.sh" || die "关闭端口跳跃清理失败，旧 NAT 规则可能残留，已停止（不禁用 hop 服务掩盖残留）"
+  elif [[ "$_hop_prev_evidence" == 1 ]]; then
+    die "关闭端口跳跃但未找到 iptables，且检测到旧跳跃链/旧跳跃配置可能残留，无法清理，已停止；请安装 iptables 后重跑"
+  else
+    warn "未找到 iptables 且无 XND_HOP/XRAY_NODE_HOP 旧链记录，跳过端口跳跃清理"
+  fi
   systemctl disable xray-node-hop >/dev/null 2>&1 || true
 fi
 
