@@ -54,7 +54,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.21"
+SCRIPT_VERSION="0.9.22"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -608,7 +608,7 @@ YAML
 build_sub_server_py() {
   cat <<'PYEOF'
 import os, socket, ssl, threading, time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ["SUB_PORT"])
@@ -621,25 +621,30 @@ MAX_BODY = 5 * 1024 * 1024
 RATE_LIMIT = 60
 MAX_RATE_CLIENTS = 4096
 _sem = threading.Semaphore(32)
-_hits = defaultdict(deque)
+_hits = OrderedDict()  # 按最近访问排序，增量清理只扫最旧端
 _hits_lock = threading.Lock()
 
-_hits_counter = 0
+def _prune_hits(now, budget):
+    # 增量清理过期 IP 记录：只从最旧端扫 budget 条，不全字典遍历、不久占锁
+    scanned = 0
+    while _hits and scanned < budget:
+        k = next(iter(_hits)); q = _hits[k]; scanned += 1
+        if q and q[-1] > now - 60:
+            break  # 最旧的都未过期，后面的更不会过期
+        del _hits[k]
 def _rate_ok(ip):
-    global _hits_counter
     now = time.monotonic()
     with _hits_lock:
-        _hits_counter += 1
-        if _hits_counter % 100 == 0 or len(_hits) > 1000:
-            # 定期清理过期 IP 记录，防 _hits 无限增长
-            for _old in [k for k, v in _hits.items() if not v or v[-1] <= now - 60]:
-                del _hits[_old]
+        _prune_hits(now, 64)
         if ip not in _hits and len(_hits) >= MAX_RATE_CLIENTS:
-            for _old in [k for k, v in _hits.items() if not v or v[-1] <= now - 60]:
-                del _hits[_old]
+            _prune_hits(now, 512)
             if len(_hits) >= MAX_RATE_CLIENTS:
                 return False  # 记录已满，拒绝新 IP（429），防内存无上限增长
-        q = _hits[ip]
+        q = _hits.get(ip)
+        if q is None:
+            q = _hits[ip] = deque()
+        else:
+            _hits.move_to_end(ip)
         while q and q[0] <= now - 60:
             q.popleft()
         if len(q) >= RATE_LIMIT:
@@ -831,29 +836,37 @@ hop_chain_owned() { # $1=iptables命令 $2=链名 [$3=预期REDIRECT端口，空
 }
 backup_unit_orig() { # $1=unit文件名；覆盖前持久备份非脚本所有的同名 unit 及原 enabled/active 状态，卸载时恢复
   local _unit="$UNIT_DIR/$1" _orig="$CONFIG_DIR/unit-orig/$1" _svc="${1%.service}"
-  [[ -f "$_unit" && ! -f "$_orig" ]] || return 0
+  [[ -f "$_unit" ]] || return 0
   # 所有权只认脚本标记，不用 Description/ExecStart 宽泛匹配（会把用户 unit 错认成脚本的）
   grep -q '^# x-nd managed' "$_unit" && return 0
   mkdir -p "$CONFIG_DIR/unit-orig" || die "同名 unit $1 备份目录创建失败，已停止（不覆盖用户 unit）"
-  cp -a "$_unit" "$_orig" || die "同名 unit $1 备份失败，已停止（不覆盖用户 unit）"
+  if [[ -f "$_orig" && -f "$_orig.state" ]]; then return 0; fi
+  # 先写状态临时文件再备份 unit，避免 unit 已备份但状态缺失的半成品
   printf '%s %s\n' "$(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found)" \
-    "$(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >"$_orig.state" \
+    "$(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >"$_orig.state.tmp" \
     || die "同名 unit $1 原状态记录失败，已停止（不覆盖用户 unit）"
+  if [[ ! -f "$_orig" ]]; then
+    cp -a "$_unit" "$_orig" || { rm -f "$_orig.state.tmp"; die "同名 unit $1 备份失败，已停止（不覆盖用户 unit）"; }
+  else
+    warn "同名 unit $1 已有备份但缺原状态记录，按当前状态补记（可能与接管前不完全一致）"
+  fi
+  mv "$_orig.state.tmp" "$_orig.state" || die "同名 unit $1 原状态记录落盘失败，已停止（不覆盖用户 unit）"
   log "同名 unit $1 非 x-nd 所有，原文件与原 enabled/active 状态已持久备份到 $_orig（卸载时恢复）"
 }
 restore_unit_orig() { # $1=unit文件名；恢复原 unit 文件与原 enabled/active 状态，成功0失败1
   local _unit="$UNIT_DIR/$1" _orig="$CONFIG_DIR/unit-orig/$1" _svc="${1%.service}" _en="" _ac="" _rc=0
   [[ -f "$_orig" ]] || return 1
-  cp -a "$_orig" "$_unit" || return 1
+  cp -a "$_orig" "$_unit.tmp-xnd" && cmp -s "$_orig" "$_unit.tmp-xnd" && mv "$_unit.tmp-xnd" "$_unit" \
+    || { rm -f "$_unit.tmp-xnd"; return 1; }
   systemctl daemon-reload >/dev/null 2>&1 || _rc=1
   if [[ -f "$_orig.state" ]]; then
     read -r _en _ac <"$_orig.state" || true
     case "${_en:-}" in
-      enabled) systemctl unmask "$_svc" >/dev/null 2>&1; systemctl enable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      disabled) systemctl unmask "$_svc" >/dev/null 2>&1; systemctl disable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      enabled) systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1; systemctl enable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      disabled) systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1; systemctl disable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
       masked) systemctl mask "$_svc" >/dev/null 2>&1 || _rc=1 ;;
       masked-runtime) systemctl mask --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      enabled-runtime) systemctl unmask "$_svc" >/dev/null 2>&1; systemctl enable --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      enabled-runtime) systemctl unmask "$_svc" >/dev/null 2>&1 || _rc=1; systemctl enable --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
       "") ;;
       *) warn "原 unit $1 状态 ${_en} 无自动恢复策略，文件已恢复请手动确认 enable 关系"; _rc=1 ;;
     esac
@@ -1725,6 +1738,10 @@ MOCK_EOF
   grep -q 'is_global' "$_self_src" || die "self-test 失败：PUBLIC_IP 未校验公网地址"
   grep -q 'IPv6 跳跃规则未生效' "$_self_src" || die "self-test 失败：hop IPv6 缺失未明示"
   grep -q '恢复备份保留在 /etc/xray-node' "$_self_src" || die "self-test 失败：卸载恢复失败仍删备份"
+  grep -q '_prune_hits(now, 64)' "$_self_src" || die "self-test 失败：限流清理非增量"
+  grep -q 'cert_covers_host "$CERT_DIR/fullchain.pem" "$NODE_HOST"' "$_self_src" || die "self-test 失败：订阅 HTTPS 未校验 SAN 覆盖"
+  grep -q '仅 IPv4 跳跃，IPv6 未生效' "$_self_src" || die "self-test 失败：汇总未明示仅 IPv4 跳跃"
+  grep -q '证书续期后权限/服务重启失败' "$_self_src" || die "self-test 失败：续期 reloadcmd 失败未明示"
   _fn_line="$(grep -n '^on_install_error()' "$_self_src" | cut -d: -f1)"
   _warp_line="$(grep -n 'SELF_TEST_WARP" == 1' "$_self_src" | head -1 | cut -d: -f1)"
   [[ -n "$_fn_line" && -n "$_warp_line" && "$_fn_line" -lt "$_warp_line" ]] \
@@ -1828,6 +1845,19 @@ valid_domain() { # $1=域名，逐 label 校验（1-63 字符、不以连字符�
 cert_still_valid() { # $1=证书文件，剩余有效期 >1 天返回 0
   [[ -f "$1" ]] && openssl x509 -in "$1" -noout -checkend 86400 >/dev/null 2>&1
 }
+cert_covers_host() { # $1=证书文件 $2=域名或IP；SAN 覆盖（精确或单级通配）返回 0，解析失败/不覆盖返回 1
+  local _san _name
+  _san="$(openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null)" || return 1
+  [[ -n "$_san" ]] || return 1
+  while IFS= read -r _name; do
+    _name="${_name//[[:space:]]/}"; _name="${_name#DNS:}"; _name="${_name#IPAddress:}"
+    [[ "$_name" == "$2" ]] && return 0
+    if [[ "$_name" == \*.* && "$2" == *."${_name#\*.}" && "${2%."${_name#\*.}"}" != *.* ]]; then
+      return 0
+    fi
+  done < <(printf '%s' "$_san" | tr ',' '\n' | grep -E 'DNS:|IP Address:' || true)
+  return 1
+}
 do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
   if ! backup_bbr_prev; then
@@ -1867,7 +1897,7 @@ do_uninstall() {
       warn "unit $svc.service 无 x-nd 标记且无接管备份，视为用户服务保留不动"
     fi
   done
-  systemctl daemon-reload
+  systemctl daemon-reload >/dev/null 2>&1 || _un_fails+=("systemctl daemon-reload 失败，unit 状态可能未刷新")
   for ipt in iptables ip6tables; do
     command -v "$ipt" >/dev/null || continue
     for _hop_chain in XND_HOP XRAY_NODE_HOP; do
@@ -1885,16 +1915,23 @@ do_uninstall() {
     local rule
     if [[ -f /etc/xray-node/ufw-rules.txt ]]; then
       while read -r rule; do
-        [[ -n "$rule" ]] && ufw delete allow "$rule" >/dev/null 2>&1 || true
+        [[ -n "$rule" ]] || continue
+        ufw delete allow "$rule" >/dev/null 2>&1 \
+          || _un_fails+=("ufw 规则 $rule 删除失败，规则可能残留（记录保留在 /etc/xray-node/ufw-rules.txt）")
       done </etc/xray-node/ufw-rules.txt
     else
       warn "无 ufw-rules.txt 记录，无法证明规则由脚本创建，保留现有 ufw 规则不按端口推断删除"
     fi
     rm -f /etc/xray-node/ufw-ports-pending.txt
-    log "ufw 放行规则已清理（仅脚本新建；pending 参考清单不删规则）"
+    if (( ${#_un_fails[@]} == 0 )); then
+      log "ufw 放行规则已清理（仅脚本新建；pending 参考清单不删规则）"
+    else
+      warn "ufw 规则未全部清理，见下方失败清单"
+    fi
   fi
-  rm -rf /usr/local/xray-node
-  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml /usr/local/bin/xnode
+  rm -rf /usr/local/xray-node || _un_fails+=("删除 /usr/local/xray-node 失败，文件可能残留")
+  rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml /usr/local/bin/xnode \
+    || _un_fails+=("删除汇总/Clash/xnode 失败，文件可能残留")
   if (( ${#_un_fails[@]} > 0 )); then
     # 任一恢复失败：保留 /etc/xray-node 中的恢复备份，不无条件删除
     warn "卸载有 ${#_un_fails[@]} 项恢复未完成，恢复备份保留在 /etc/xray-node（unit-orig/、bbr-prev.txt、bbr-conf-orig.txt），手动恢复后自行删除该目录："
@@ -2590,7 +2627,7 @@ elif [[ "$IP_MODE" == 1 ]]; then
       /root/.acme.sh/acme.sh --install-cert -d "$PUBLIC_IP" --ecc \
         --key-file "$CERT_DIR/key.pem" \
         --fullchain-file "$CERT_DIR/fullchain.pem" \
-        --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem 2>/dev/null; chmod 640 $CERT_DIR/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" && _ip_cert_ok=1 && CERT_OK=1
+        --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem && systemctl restart xray-node xray-node-sub || { echo \"[x] 证书续期后权限/服务重启失败，请手动检查 xray-node 与 xray-node-sub\" >&2; exit 1; }" && _ip_cert_ok=1 && CERT_OK=1
     fi
   fi
   if [[ "$_ip_cert_ok" == 1 ]]; then
@@ -2631,11 +2668,11 @@ else
   /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem 2>/dev/null; chmod 640 $CERT_DIR/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
+    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem && systemctl restart xray-node xray-node-sub || { echo \"[x] 证书续期后权限/服务重启失败，请手动检查 xray-node 与 xray-node-sub\" >&2; exit 1; }" \
   || /root/.acme.sh/acme.sh --install-cert -d "$NODE_HOST" --ecc \
     --key-file "$CERT_DIR/key.pem" \
     --fullchain-file "$CERT_DIR/fullchain.pem" \
-    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem 2>/dev/null; chmod 640 $CERT_DIR/key.pem 2>/dev/null; systemctl restart xray-node xray-node-sub || true" \
+    --reloadcmd "chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem && systemctl restart xray-node xray-node-sub || { echo \"[x] 证书续期后权限/服务重启失败，请手动检查 xray-node 与 xray-node-sub\" >&2; exit 1; }" \
   || die "证书安装失败"
   CERT_OK=1
 fi
@@ -2646,8 +2683,11 @@ fi
 
 # ---------- BBR ----------
 if [[ "${BBR_MODE:-on}" == off && -f "$BBR_CONF" ]]; then
-  restore_bbr_prev || warn "BBR_MODE=off 恢复未完全成功，见上方清单（备份已保留）"
-  log "BBR_MODE=off：已移除之前脚本留下的 BBR 配置"
+  if restore_bbr_prev; then
+    log "BBR_MODE=off：已移除之前脚本留下的 BBR 配置并恢复原参数"
+  else
+    warn "BBR_MODE=off 恢复未完全成功，见上方清单（备份已保留，BBR 配置可能仍在生效）"
+  fi
 fi
 if [[ "${BBR_MODE:-on}" == on ]]; then
   if backup_bbr_prev; then
@@ -2842,9 +2882,16 @@ chmod 755 "$INSTALL_DIR/hop.sh"
 backup_unit_orig xray-node-hop.service
 build_hop_unit "$INSTALL_DIR" >/etc/systemd/system/xray-node-hop.service
 systemctl daemon-reload
+HOP_SUMMARY=""
 if [[ "$HY2_HOPPING" == on ]]; then
   systemctl enable xray-node-hop >/dev/null
   "$INSTALL_DIR/hop.sh" || die "端口跳跃 iptables 规则写入失败"
+  if command -v ip6tables >/dev/null && ip6tables -t nat -L >/dev/null 2>&1; then
+    HOP_SUMMARY="端口跳跃:   UDP $HY2_HOP_RANGE → $HY2_PORT（IPv4+IPv6）"
+  else
+    HOP_SUMMARY="端口跳跃:   UDP $HY2_HOP_RANGE → $HY2_PORT（仅 IPv4 跳跃，IPv6 未生效）"
+    warn "仅 IPv4 跳跃，IPv6 未生效（ip6tables 缺失或不支持 nat）"
+  fi
   log "Hy2 端口跳跃已开启：UDP $HY2_HOP_RANGE → $HY2_PORT（重启自动恢复）"
 else
   "$INSTALL_DIR/hop.sh" || die "关闭端口跳跃清理失败，旧 NAT 规则可能残留，已停止（不禁用 hop 服务掩盖残留）"
@@ -2891,9 +2938,13 @@ if [[ "$SUB_MODE" == on ]]; then
   SUB_SCHEME="http"; _sub_cert=""; _sub_key=""
   if [[ "${CERT_OK:-0}" == 1 && "${HY2_INSECURE:-0}" == 0 \
         && -f "$CERT_DIR/fullchain.pem" && -f "$CERT_DIR/key.pem" ]]; then
-    SUB_SCHEME="https"
-    _sub_cert="$CERT_DIR/fullchain.pem"
-    _sub_key="$CERT_DIR/key.pem"
+    if cert_covers_host "$CERT_DIR/fullchain.pem" "$NODE_HOST"; then
+      SUB_SCHEME="https"
+      _sub_cert="$CERT_DIR/fullchain.pem"
+      _sub_key="$CERT_DIR/key.pem"
+    else
+      warn "证书 SAN 不覆盖订阅域名 $NODE_HOST，订阅短链回退 HTTP（HTTPS 会被客户端拒绝），请确认证书域名一致后重跑"
+    fi
   fi
   umask 077
   cat >"$CONFIG_DIR/sub.env" <<EOF
@@ -2989,7 +3040,8 @@ Xray 版本:  $XRAY_VERSION
 节点模式:   $NODE_MODE（$NODE_DESC）
 出口:       $EXIT_TAG（WARP_MODE=$WARP_MODE）${WARP_FAIL:+ 失败原因: $WARP_FAIL}
 路由:       $ROUTING_MODE（完整 9 条，Geodata 每天 04:00 从 Loyalsoldier 自动更新）
-${XHTTP_SUMMARY}${HY2_SUMMARY}配置文件:   $CONFIG_DIR/config.json
+${XHTTP_SUMMARY}${HY2_SUMMARY}${HOP_SUMMARY:+$HOP_SUMMARY
+}配置文件:   $CONFIG_DIR/config.json
 Clash 配置: $CLASH_FILE
 ${SUB_SUMMARY}自检:       $SELF_CHECK
 服务:       systemctl status xray-node
