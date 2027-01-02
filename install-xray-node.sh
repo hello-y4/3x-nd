@@ -54,7 +54,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.26"
+SCRIPT_VERSION="0.9.27"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -162,9 +162,16 @@ ensure_sub_user() { # 订阅服务专用低权限系统用户（用户资产：�
 }
 apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary/config 仍 600 root
   if [[ "${SUB_MODE:-on}" == off ]]; then
-    # 关短链：不建用户、不给 xnd-sub 私钥读权限，key 收回 600 root
-    [[ -f "$CERT_DIR/key.pem" ]] && chmod 600 "$CERT_DIR/key.pem"
+    # 关短链完整回收：不建用户；订阅凭据文件与私钥收回 root:root 600，
+    # 配置/证书目录收回 root:root 700，xnd-sub 不再能读旧订阅凭据
+    local _f
+    for _f in "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env" "$CERT_DIR/key.pem"; do
+      [[ -f "$_f" ]] && { chown root:root "$_f" 2>/dev/null || true; chmod 600 "$_f"; }
+    done
     [[ -f "$CERT_DIR/fullchain.pem" ]] && chmod 644 "$CERT_DIR/fullchain.pem"
+    for _f in "$CONFIG_DIR" "$CERT_DIR"; do
+      [[ -d "$_f" ]] && { chown root:root "$_f" 2>/dev/null || true; chmod 700 "$_f"; }
+    done
     return 0
   fi
   ensure_sub_user
@@ -189,10 +196,10 @@ xnode_is_ours() { # $1=路径；脚本生成的 xnode 带标记（旧版以运�
   [[ -f "$1" ]] && grep -qE '^# x-nd managed|^# x-nd 运维快捷命令' "$1"
 }
 backup_xnode_orig() { # 覆盖前持久备份非脚本所有的原 xnode 命令，卸载时恢复（不删用户命令）
-  [[ -e "$XNODE_BIN" ]] || return 0
+  [[ -e "$XNODE_BIN" || -L "$XNODE_BIN" ]] || return 0 # 含悬空符号链接
   xnode_is_ours "$XNODE_BIN" && return 0
   mkdir -p "$CONFIG_DIR" || die "原 xnode 备份目录创建失败，已停止（不覆盖用户命令 $XNODE_BIN）"
-  if [[ -e "$CONFIG_DIR/xnode-orig" ]]; then
+  if [[ -e "$CONFIG_DIR/xnode-orig" || -L "$CONFIG_DIR/xnode-orig" ]]; then
     warn "原 xnode 已有持久备份 $CONFIG_DIR/xnode-orig，保留首次备份不覆盖"
     return 0
   fi
@@ -201,9 +208,67 @@ backup_xnode_orig() { # 覆盖前持久备份非脚本所有的原 xnode 命令�
   log "原有命令 $XNODE_BIN 非 x-nd 所有，已持久备份到 $CONFIG_DIR/xnode-orig（卸载时恢复）"
 }
 restore_xnode_orig() { # 卸载恢复原 xnode；成功0失败1（备份保留由调用方处理）
-  [[ -e "$CONFIG_DIR/xnode-orig" ]] || return 1
-  cp -a "$CONFIG_DIR/xnode-orig" "$XNODE_BIN.tmp-xnd" && cmp -s "$CONFIG_DIR/xnode-orig" "$XNODE_BIN.tmp-xnd" \
-    && mv "$XNODE_BIN.tmp-xnd" "$XNODE_BIN" || { rm -f "$XNODE_BIN.tmp-xnd"; return 1; }
+  [[ -e "$CONFIG_DIR/xnode-orig" || -L "$CONFIG_DIR/xnode-orig" ]] || return 1
+  [[ -d "$XNODE_BIN" && ! -L "$XNODE_BIN" ]] && return 1 # 目标是目录不 mv 进去
+  rm -f "$XNODE_BIN.tmp-xnd"
+  if [[ -L "$CONFIG_DIR/xnode-orig" ]]; then
+    # 原命令是符号链接（含悬空）：按链接本身恢复，cmp 跟随目标对悬空链接无效，改比 readlink
+    cp -a "$CONFIG_DIR/xnode-orig" "$XNODE_BIN.tmp-xnd" \
+      && [[ -L "$XNODE_BIN.tmp-xnd" && "$(readlink "$XNODE_BIN.tmp-xnd")" == "$(readlink "$CONFIG_DIR/xnode-orig")" ]] \
+      && mv -f "$XNODE_BIN.tmp-xnd" "$XNODE_BIN" || { rm -f "$XNODE_BIN.tmp-xnd"; return 1; }
+  else
+    cp -a "$CONFIG_DIR/xnode-orig" "$XNODE_BIN.tmp-xnd" && cmp -s "$CONFIG_DIR/xnode-orig" "$XNODE_BIN.tmp-xnd" \
+      && mv -f "$XNODE_BIN.tmp-xnd" "$XNODE_BIN" || { rm -f "$XNODE_BIN.tmp-xnd"; return 1; }
+  fi
+}
+install_xnode() { # 写 xnode：同目录临时普通文件原子替换，绝不跟随原符号链接写穿目标文件
+  backup_xnode_orig
+  [[ -d "$XNODE_BIN" && ! -L "$XNODE_BIN" ]] && die "$XNODE_BIN 是目录，无法写入 xnode 命令，已停止"
+  local _tmp
+  _tmp="$(mktemp "$(dirname "$XNODE_BIN")/.xnode.xnd-tmp.XXXXXX")" \
+    || die "xnode 临时文件创建失败，已停止（未覆盖原命令）"
+  cat >"$_tmp" <<'XNODE_EOF'
+#!/usr/bin/env bash
+# x-nd managed
+# x-nd 运维快捷命令
+set -uo pipefail
+SUMMARY="/usr/x-nd-summary.txt"
+case "${1:-info}" in
+  info)
+    [[ -f "$SUMMARY" ]] || { echo "未找到节点汇总文件"; exit 1; }
+    cat "$SUMMARY"
+    if command -v qrencode >/dev/null; then
+      grep -E '^(v2rayN 短链|Clash 短链):' "$SUMMARY" | while read -r line; do
+        echo "----------------------------------------"
+        echo "二维码: $line"
+        qrencode -t ANSIUTF8 "${line#*: }"
+      done
+    fi
+    ;;
+  restart)
+    systemctl restart xray-node
+    systemctl is-active --quiet xray-node-sub && systemctl restart xray-node-sub || true
+    echo "节点服务已重启"
+    ;;
+  status) systemctl status xray-node xray-node-sub xray-node-hop --no-pager || true ;;
+  log)
+    if [[ "${2:-}" == "-f" ]]; then
+      journalctl -u xray-node -f -n 50
+    else
+      journalctl -u xray-node -n "${2:-50}" --no-pager
+    fi
+    ;;
+  *)
+    echo "用法: xnode [info|restart|status|log [行数|-f]]"
+    echo "  info     查看节点配置、订阅链接及二维码（默认）"
+    echo "  restart  重启节点与订阅服务"
+    echo "  status   查看运行状态"
+    echo "  log      查看内核日志（-f 实时跟踪）"
+    ;;
+esac
+XNODE_EOF
+  chmod 755 "$_tmp" && mv -f "$_tmp" "$XNODE_BIN" \
+    || { rm -f "$_tmp"; die "xnode 写入失败（原命令未被写穿，备份在 $CONFIG_DIR/xnode-orig）"; }
 }
 # crontab 合并恢复：$1=安装前快照 $2=当前 crontab；输出合并结果。
 # 只摘脚本新增的 acme --cron 行（超出原表同行数量的部分），保留安装期间外部新增行；
@@ -1210,6 +1275,28 @@ _rb_remove() { # $1=路径，白名单外跳过并 warn 返回1；rm -rf 仅目�
   if ! _rb_safe_path "$1"; then warn "回滚跳过白名单外路径: ${1:-<空>}"; return 1; fi
   if [[ -d "$1" && ! -L "$1" ]]; then rm -rf -- "$1"; else rm -f -- "$1"; fi
 }
+_rb_add() { # $1=路径（文件/目录/symlink）；manifest: 存在|权限|序号|类型l/d/f/o/D|路径
+  _rb_idx=$((_rb_idx+1))
+  if [[ -e "$1" || -L "$1" ]]; then
+    cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || return 1
+    local _type=o _mode=""
+    if [[ -L "$1" ]]; then _type=l
+    elif [[ -d "$1" ]]; then _type=d; _mode="$(stat -c %a "$1" 2>/dev/null || echo 755)"
+    elif [[ -f "$1" ]]; then _type=f; _mode="$(stat -c %a "$1" 2>/dev/null || echo 644)"
+    else _mode="$(stat -c %a "$1" 2>/dev/null || echo 644)"; fi
+    echo "1|$_mode|$_rb_idx|$_type|$1" >>"$ROLLBACK_DIR/manifest"
+  else
+    echo "0||$_rb_idx|-|$1" >>"$ROLLBACK_DIR/manifest"
+  fi
+}
+_rb_add_dir_meta() { # $1=目录；只记属主/属组/权限（类型D，权限字段 mode@uid@gid），不复制整棵目录
+  _rb_idx=$((_rb_idx+1))
+  if [[ -d "$1" && ! -L "$1" ]]; then
+    echo "1|$(stat -c '%a@%u@%g' "$1" 2>/dev/null || echo '755@0@0')|$_rb_idx|D|$1" >>"$ROLLBACK_DIR/manifest"
+  else
+    echo "0||$_rb_idx|D|$1" >>"$ROLLBACK_DIR/manifest"
+  fi
+}
 on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，不吞错误
   set +e
   local ROLLBACK_FAILS=()
@@ -1231,6 +1318,21 @@ on_install_error() { # $1=出错行 $2=退出码；逐项记录恢复失败，�
     : >"$ROLLBACK_DIR/ufw-new-rules"
   fi
   while IFS='|' read -r _ex _mode _idx _type _orig; do
+    if [[ "$_type" == D ]]; then
+      # 目录本身（CONFIG_DIR/CERT_DIR）：只恢复属主/属组/权限，不删不复制内容；
+      # 原不存在则尝试 rmdir 空目录，非空保留并 warn（不整棵删除）
+      if [[ "$_orig" != "$CONFIG_DIR" && "$_orig" != "$CERT_DIR" ]]; then
+        _rb_fail "目录元数据条目路径异常未恢复: ${_orig:-<空>}"; continue
+      fi
+      if [[ "$_ex" == 1 ]]; then
+        mkdir -p "$_orig" || { _rb_fail "建目录失败: $_orig"; continue; }
+        _dir_own="${_mode#*@}"; chown "${_dir_own%@*}:${_dir_own#*@}" "$_orig" 2>/dev/null || _rb_fail "目录属主属组恢复失败: $_orig (${_mode#*@})"
+        chmod "${_mode%%@*}" "$_orig" || _rb_fail "目录权限恢复失败: $_orig (${_mode%%@*})"
+      else
+        rmdir "$_orig" 2>/dev/null || warn "回滚：目录 $_orig 安装前不存在但现非空，保留不整棵删除"
+      fi
+      continue
+    fi
     if [[ "$_ex" == 1 ]]; then
       if ! _rb_safe_path "$_orig"; then _rb_fail "白名单外路径未恢复: ${_orig:-<空>}"; continue; fi
       [[ -e "$ROLLBACK_DIR/$_idx" || -L "$ROLLBACK_DIR/$_idx" ]] || { _rb_fail "备份缺失: $_orig"; continue; }
@@ -1428,8 +1530,12 @@ if [[ "$SELF_TEST_LIFECYCLE" == 1 ]]; then
 fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
-  _sc_fail=0 _sc_pid="" _sc_tmp="" _sc_pass_n=0 _sc_fail_n=0 _sc_start=$SECONDS
-  _sc_total_deadline=$((SECONDS + ${SCEN_TOTAL_TIMEOUT:-90}))
+  _sc_fail=0 _sc_pid="" _sc_tmp="" _sc_pass_n=0 _sc_fail_n=0 _sc_timeout_n=0 _sc_notrun_n=0 _sc_start=$SECONDS
+  # 总预算按最坏耗时重算：8 个 dry-run × 单场景上限 12s + 订阅实测 60s
+  # （启动/就绪等待 + 200/404 + 限速循环 30s）；SCEN_TOTAL_TIMEOUT 可覆盖
+  _sc_per=12 _sc_dry_n=8 _sc_sub_budget=60
+  _sc_budget="${SCEN_TOTAL_TIMEOUT:-$((_sc_dry_n * _sc_per + _sc_sub_budget))}"
+  _sc_total_deadline=$((SECONDS + _sc_budget))
   _sc_cleanup() { # 统一清理：无论正常/失败/中断都杀后台订阅进程并删临时目录
     [[ -n "${_sc_pid:-}" ]] && { kill "$_sc_pid" 2>/dev/null || true; wait "$_sc_pid" 2>/dev/null || true; _sc_pid=""; }
     [[ -n "${_sc_tmp:-}" && -d "$_sc_tmp" ]] && rm -rf "$_sc_tmp"
@@ -1442,15 +1548,19 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     local _desc="$1" _expect="$2"; shift 2
     local _out _sc_rc=0 _remain=$(( _sc_total_deadline - SECONDS )) _t0=$SECONDS _dur _why=""
     if (( _remain <= 0 )); then
-      warn "场景失败：$_desc（场景测试总超时 ${SCEN_TOTAL_TIMEOUT:-90}s）耗时 0s 退出码 -"
-      _sc_fail=1; _sc_fail_n=$((_sc_fail_n+1)); return
+      warn "场景未执行：$_desc（总预算 ${_sc_budget}s 已耗尽）耗时 0s 退出码 -"
+      _sc_fail=1; _sc_notrun_n=$((_sc_notrun_n+1)); return
     fi
-    (( _remain > 12 )) && _remain=12
+    local _capped=0
+    if (( _remain > _sc_per )); then _remain=$_sc_per; else _capped=1; fi
     # timeout -k：TERM 后 2s 仍不退则 KILL，确保超时子进程确实退出不残留阻塞后续场景
     _out="$(timeout -k 2 "${_remain}s" env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
     _dur=$((SECONDS - _t0))
     _out="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$_out")"
-    if [[ "$_sc_rc" == 124 || "$_sc_rc" == 137 ]]; then _why="dry-run 超时 ${_remain}s（子进程已终止）"
+    if [[ "$_sc_rc" == 124 || "$_sc_rc" == 137 ]]; then
+      _sc_timeout_n=$((_sc_timeout_n+1))
+      if [[ "$_capped" == 1 ]]; then _why="dry-run 总预算超时（剩余 ${_remain}s，子进程已终止）"
+      else _why="dry-run 单场景超时 ${_remain}s（子进程已终止）"; fi
     elif [[ "$_sc_rc" != 0 ]]; then _why="dry-run 退出码 $_sc_rc"
     elif grep -qF '[x]' <<<"$_out"; then _why="dry-run 有错误输出"
     elif ! grep -qF "$_expect" <<<"$_out"; then _why="计划缺「$_expect」"; fi
@@ -1470,7 +1580,13 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   _sc_run "端口变更计划" "TCP 8443" DOMAIN=node.example.com NODE_MODE=xhttp XHTTP_PORT=8443 SUB_MODE=off WARP_MODE=direct
   _sc_run "订阅端口变更计划" "短链服务 TCP 18080" DOMAIN=node.example.com NODE_MODE=both SUB_MODE=on SUB_PORT=18080 WARP_MODE=direct
   _sc_run "双节点+域名+关短链+warp" "不开启短链" DOMAIN=node.example.com NODE_MODE=both SUB_MODE=off WARP_MODE=warp-masque
-  # 订阅服务本地实测：随机端口起服务，200/404/429
+  # 订阅服务本地实测：随机端口起服务，200/404/429（纳入统一总 deadline）
+  _sc_sub_ran=0 _sc_port=""
+  if (( SECONDS >= _sc_total_deadline )); then
+    warn "场景未执行：订阅 200/404/429（总预算 ${_sc_budget}s 已耗尽）"
+    _sc_fail=1; _sc_notrun_n=$((_sc_notrun_n+1))
+  else
+  _sc_sub_ran=1
   _sc_tmp="$(mktemp -d)"
   echo "hello-sub" >"$_sc_tmp/sub.txt"; echo "clash: {}" >"$_sc_tmp/clash.yaml"
   build_sub_server_py >"$_sc_tmp/sub-server.py"
@@ -1482,26 +1598,37 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   kill -0 "$_sc_pid" 2>/dev/null || { warn "场景失败：订阅测试进程启动后已退出"; _sc_fail=1; }
   _code() { local _c; _c="$(curl -s --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$_sc_port$1" 2>/dev/null || true)"; echo "${_c:-000}"; }
   # 等订阅服务真正监听（慢环境 sleep 1 不够会误报 200/404 失败）
-  for _i in $(seq 1 50); do [[ "$(_code /sctestpath)" != 000 ]] && break; sleep 0.2; done
+  for _i in $(seq 1 50); do
+    (( SECONDS >= _sc_total_deadline )) && { warn "场景超时：订阅就绪等待超过总预算 ${_sc_budget}s"; _sc_fail=1; _sc_timeout_n=$((_sc_timeout_n+1)); break; }
+    [[ "$(_code /sctestpath)" != 000 ]] && break; sleep 0.2
+  done
   [[ "$(_code /sctestpath)" == 200 ]] && log "场景通过：订阅 200" || { warn "场景失败：订阅 200"; _sc_fail=1; }
   [[ "$(_code /nope)" == 404 ]] && log "场景通过：订阅 404" || { warn "场景失败：订阅 404"; _sc_fail=1; }
   _last=""; _sc_deadline=$((SECONDS+30))
+  (( _sc_deadline > _sc_total_deadline )) && _sc_deadline=$_sc_total_deadline
   for _i in $(seq 1 65); do
-    if (( SECONDS > _sc_deadline )); then warn "场景失败：订阅限速循环总超时 30s"; _sc_fail=1; break; fi
+    if (( SECONDS > _sc_deadline )); then warn "场景超时：订阅限速循环超过 deadline（30s 与总预算取小）"; _sc_fail=1; _sc_timeout_n=$((_sc_timeout_n+1)); break; fi
     _last="$(_code /sctestpath)"
   done
   [[ "$_last" == 429 ]] && log "场景通过：订阅限速 429" || { warn "场景失败：订阅限速（末次 $_last）"; _sc_fail=1; }
-  _sc_saved_pid="$_sc_pid"
+  fi
+  _sc_saved_pid="$_sc_pid" _sc_saved_tmp="$_sc_tmp"
   _sc_cleanup
-  # 残留进程检查：清理后测试进程仍存活判失败（防残留占端口/假阳性）
+  # 清理检查：进程、端口、临时目录全部清理才算干净（防残留占端口/假阳性）
   if [[ -n "${_sc_saved_pid:-}" ]] && kill -0 "$_sc_saved_pid" 2>/dev/null; then
     warn "场景失败：订阅测试进程 $_sc_saved_pid 清理后仍存活（残留）"; _sc_fail=1
     kill -9 "$_sc_saved_pid" 2>/dev/null || true
   fi
-  (( SECONDS <= _sc_total_deadline )) || { warn "场景失败：场景测试总超时 ${SCEN_TOTAL_TIMEOUT:-90}s"; _sc_fail=1; }
+  if [[ "$_sc_sub_ran" == 1 && -n "$_sc_port" ]] && python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$_sc_port" 2>/dev/null; then
+    warn "场景失败：订阅测试端口 $_sc_port 清理后仍可连接（残留监听）"; _sc_fail=1
+  fi
+  if [[ -n "${_sc_saved_tmp:-}" && -e "$_sc_saved_tmp" ]]; then
+    warn "场景失败：订阅测试临时目录 $_sc_saved_tmp 清理后仍存在"; _sc_fail=1; rm -rf "$_sc_saved_tmp"
+  fi
+  (( SECONDS <= _sc_total_deadline )) || { warn "场景超时：总耗时超过总预算 ${_sc_budget}s"; _sc_fail=1; _sc_timeout_n=$((_sc_timeout_n+1)); }
   echo "需真机验证：首次/重复安装、卸载后重装、证书续期失败回退、降权用户读证书（dry-run 与本地实测不改系统）"
-  log "场景汇总：dry-run 通过 $_sc_pass_n 失败 $_sc_fail_n，总耗时 $((SECONDS - _sc_start))s"
-  [[ "$_sc_fail" == 0 ]] || die "场景测试有失败项（通过 $_sc_pass_n 失败 $_sc_fail_n）"
+  log "场景汇总：dry-run 通过 $_sc_pass_n 失败 $_sc_fail_n 超时 $_sc_timeout_n 未执行 $_sc_notrun_n，总耗时 $((SECONDS - _sc_start))s（总预算 ${_sc_budget}s）"
+  [[ "$_sc_fail" == 0 ]] || die "场景测试未全部通过（通过 $_sc_pass_n 失败 $_sc_fail_n 超时 $_sc_timeout_n 未执行 $_sc_notrun_n）"
   log "场景测试全部通过"
   exit 0
 fi
@@ -1836,6 +1963,37 @@ MOCK_EOF
     || die "self-test 失败：原 xnode 恢复失败"
   grep -q 'user-xnode' "$_xtest/bin/xnode" || die "self-test 失败：卸载未恢复原 xnode"
   rm -rf "$_xtest"
+  # 故障注入：原 xnode 是指向用户文件的符号链接，安装不得写穿目标，卸载恢复链接
+  _xtest="$(mktemp -d)"; mkdir -p "$_xtest/etc" "$_xtest/bin"
+  echo "user-target-content" >"$_xtest/bin/user-cmd"
+  ln -s "$_xtest/bin/user-cmd" "$_xtest/bin/xnode"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" install_xnode ) >/dev/null 2>&1 \
+    || die "self-test 失败：xnode 符号链接场景安装失败"
+  [[ "$(cat "$_xtest/bin/user-cmd")" == user-target-content ]] \
+    || die "self-test 失败：xnode 写入写穿符号链接覆盖了用户目标文件"
+  [[ -f "$_xtest/bin/xnode" && ! -L "$_xtest/bin/xnode" ]] && grep -q '# x-nd managed' "$_xtest/bin/xnode" \
+    || die "self-test 失败：xnode 未原子替换符号链接本身"
+  [[ -L "$_xtest/etc/xnode-orig" ]] || die "self-test 失败：原 xnode 符号链接未按链接备份"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" restore_xnode_orig ) \
+    || die "self-test 失败：原 xnode 符号链接恢复失败"
+  [[ -L "$_xtest/bin/xnode" && "$(readlink "$_xtest/bin/xnode")" == "$_xtest/bin/user-cmd" \
+     && "$(cat "$_xtest/bin/user-cmd")" == user-target-content ]] \
+    || die "self-test 失败：卸载未恢复原 xnode 符号链接或目标被改"
+  rm -rf "$_xtest"
+  # 故障注入：原 xnode 是悬空符号链接，备份/安装/恢复都不漏、不创建目标
+  _xtest="$(mktemp -d)"; mkdir -p "$_xtest/etc" "$_xtest/bin"
+  ln -s "$_xtest/bin/no-such-target" "$_xtest/bin/xnode"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" install_xnode ) >/dev/null 2>&1 \
+    || die "self-test 失败：xnode 悬空链接场景安装失败"
+  [[ ! -e "$_xtest/bin/no-such-target" ]] \
+    || die "self-test 失败：xnode 写入跟随悬空链接创建了目标文件"
+  [[ -f "$_xtest/bin/xnode" && ! -L "$_xtest/bin/xnode" && -L "$_xtest/etc/xnode-orig" ]] \
+    || die "self-test 失败：悬空链接未备份或未原子替换"
+  ( CONFIG_DIR="$_xtest/etc" XNODE_BIN="$_xtest/bin/xnode" restore_xnode_orig ) \
+    || die "self-test 失败：悬空 xnode 链接恢复失败"
+  [[ -L "$_xtest/bin/xnode" && "$(readlink "$_xtest/bin/xnode")" == "$_xtest/bin/no-such-target" ]] \
+    || die "self-test 失败：卸载未恢复悬空 xnode 链接"
+  rm -rf "$_xtest"
   # 故障注入：crontab 合并恢复保留外部新增行、只摘脚本 acme cron 行、补回原行
   _ctest="$(mktemp -d)"
   printf '%s\n' '0 3 * * * /usr/bin/backup' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh" > /dev/null' >"$_ctest/orig"
@@ -1895,14 +2053,58 @@ MOCK_EOF
   [[ -L "$_mtest/units/xray-node.service" && "$(readlink "$_mtest/units/xray-node.service")" == /dev/null ]] \
     || die "self-test 失败：masked unit 未恢复为 /dev/null 链接"
   rm -rf "$_mtest"
-  # SUB_MODE=off 不给 xnd-sub 私钥读权限
+  # on→off 权限回收回归：先模拟 SUB_MODE=on 的 640/750+xnd-sub 组状态，再切 off 全回收
   _ptest="$(mktemp -d)"; mkdir -p "$_ptest/etc" "$_ptest/cert"
+  for _pf in sub.txt clash.yaml sub.env; do echo cred >"$_ptest/etc/$_pf"; chmod 640 "$_ptest/etc/$_pf"; done
   echo key >"$_ptest/cert/key.pem"; chmod 640 "$_ptest/cert/key.pem"
   echo cert >"$_ptest/cert/fullchain.pem"
+  chmod 750 "$_ptest/etc" "$_ptest/cert"
+  if [[ "$(id -u)" == 0 ]]; then chgrp 1 "$_ptest/etc" "$_ptest/cert" "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; fi
   ( SUB_MODE=off CONFIG_DIR="$_ptest/etc" CERT_DIR="$_ptest/cert" apply_sub_perms )
-  [[ "$(stat -c %a "$_ptest/cert/key.pem")" == 600 ]] \
-    || die "self-test 失败：SUB_MODE=off 私钥未收回 600"
+  for _pf in "$_ptest/etc/sub.txt" "$_ptest/etc/clash.yaml" "$_ptest/etc/sub.env" "$_ptest/cert/key.pem"; do
+    [[ "$(stat -c %a "$_pf")" == 600 ]] \
+      || die "self-test 失败：SUB_MODE=off 未回收订阅凭据权限 $_pf（应 600）"
+    if [[ "$(id -u)" == 0 && "$(stat -c %g "$_pf")" != 0 ]]; then
+      die "self-test 失败：SUB_MODE=off 订阅凭据组未收回 root $_pf"
+    fi
+    # 以 xnd-sub 身份实际尝试读取必须失败；无该用户时以 600 权限位断言（组/其他无读位）
+    if id "$SUB_USER" >/dev/null 2>&1 && command -v runuser >/dev/null; then
+      runuser -u "$SUB_USER" -- cat "$_pf" >/dev/null 2>&1 \
+        && die "self-test 失败：SUB_MODE=off 后 xnd-sub 仍可读 $_pf"
+    fi
+  done
+  for _pf in "$_ptest/etc" "$_ptest/cert"; do
+    [[ "$(stat -c %a "$_pf")" == 700 ]] \
+      || die "self-test 失败：SUB_MODE=off 目录权限未回收 700 $_pf"
+    if [[ "$(id -u)" == 0 && "$(stat -c %g "$_pf")" != 0 ]]; then
+      die "self-test 失败：SUB_MODE=off 目录组未收回 root $_pf"
+    fi
+  done
   rm -rf "$_ptest"
+  # 目录元数据回滚：CONFIG_DIR/CERT_DIR 属主属组权限经 EXIT 回滚恢复到安装前
+  _dtest="$(mktemp -d)"; mkdir -p "$_dtest/etc" "$_dtest/etc/cert" "$_dtest/work/rollback" "$_dtest/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$_dtest/bin/systemctl"; chmod +x "$_dtest/bin/systemctl"
+  _orig_gid="$(id -g)"; [[ "$(id -u)" == 0 ]] && _orig_gid=1
+  chmod 751 "$_dtest/etc"; chmod 711 "$_dtest/etc/cert"
+  if [[ "$(id -u)" == 0 ]]; then chgrp 1 "$_dtest/etc" "$_dtest/etc/cert"; fi
+  ( ROLLBACK_DIR="$_dtest/work/rollback" _rb_idx=0; : >"$_dtest/work/rollback/manifest"
+    _rb_add_dir_meta "$_dtest/etc/cert"; _rb_add_dir_meta "$_dtest/etc" )
+  grep -qE '^1\|711@[0-9]+@[0-9]+\|[0-9]+\|D\|' "$_dtest/work/rollback/manifest" \
+    || die "self-test 失败：目录元数据未入回滚 manifest（类型D）"
+  : >"$_dtest/work/rollback/services"
+  chmod 750 "$_dtest/etc" "$_dtest/etc/cert"
+  if [[ "$(id -u)" == 0 ]]; then chgrp 0 "$_dtest/etc" "$_dtest/etc/cert"; fi
+  _rb_rc=0
+  ( PATH="$_dtest/bin:$PATH" CONFIG_DIR="$_dtest/etc" CERT_DIR="$_dtest/etc/cert" \
+      TMPDIR_WORK="$_dtest/work" ROLLBACK_DIR="$_dtest/work/rollback" \
+      INSTALL_STARTED=1 INSTALL_OK=0 ROLLBACK_DONE=0 EXISTING=1
+    trap 'install_exit $?' EXIT; die "故障注入：目录权限改后中途失败" ) >/dev/null 2>&1 || _rb_rc=$?
+  [[ "$_rb_rc" == 1 ]] || die "self-test 失败：目录回滚故障注入退出码 $_rb_rc != 1"
+  [[ "$(stat -c %a "$_dtest/etc")" == 751 && "$(stat -c %a "$_dtest/etc/cert")" == 711 ]] \
+    || die "self-test 失败：回滚未恢复 CONFIG_DIR/CERT_DIR 目录权限"
+  [[ "$(stat -c %g "$_dtest/etc")" == "$_orig_gid" && "$(stat -c %g "$_dtest/etc/cert")" == "$_orig_gid" ]] \
+    || die "self-test 失败：回滚未恢复 CONFIG_DIR/CERT_DIR 属组"
+  rm -rf "$_dtest"
   # 续期回调模拟：关订阅（unit 文件仍在但未启用）触发续期，私钥不得重新开放 640
   _rtest="$(mktemp -d)"; mkdir -p "$_rtest/bin" "$_rtest/units" "$_rtest/cert"
   printf '# x-nd managed\n[Service]\n' >"$_rtest/units/xray-node-sub.service"
@@ -2048,7 +2250,11 @@ MOCK_EOF
   grep -q '拒绝以 HTTP 明文传输订阅凭据' "$_self_src" || die "self-test 失败：订阅可能 HTTP 明文"
   grep -q '_existing_count' "$_self_src" || die "self-test 失败：多条 A 记录未处理"
   grep -q '未查到 AAAA' "$_self_src" || die "self-test 失败：下行域名缺 AAAA 检查"
-  grep -q 'SCEN_TOTAL_TIMEOUT' "$_self_src" || die "self-test 失败：场景测试缺总超时"
+  grep -q 'SCEN_TOTAL_TIMEOUT' "$_self_src" && grep -q '_sc_dry_n \* _sc_per + _sc_sub_budget' "$_self_src" || die "self-test 失败：场景总预算未按场景数×上限+订阅重算"
+  grep -q '场景未执行' "$_self_src" && grep -q '_sc_timeout_n' "$_self_src" || die "self-test 失败：场景结果未区分失败/超时/未执行"
+  grep -qF '|| -f "$BBR_PREV" || -f "$BBR_ORIG"' "$_self_src" || die "self-test 失败：BBR_MODE=off 未按备份记录判断恢复"
+  grep -q '_rb_add_dir_meta "$CERT_DIR"' "$_self_src" && grep -q '_rb_add_dir_meta "$CONFIG_DIR"' "$_self_src" || die "self-test 失败：配置/证书目录未入回滚 manifest"
+  if grep -q 'cat >"$XNODE_BIN"' "$_self_src"; then die "self-test 失败：xnode 仍直接重定向写入（符号链接写穿）"; fi
   grep -q '清理后仍存活' "$_self_src" || die "self-test 失败：场景测试缺残留进程检查"
   grep -q '无独立签名认证' "$_self_src" || die "self-test 失败：供应链校验边界未明示"
   _fn_line="$(grep -n '^on_install_error()' "$_self_src" | cut -d: -f1)"
@@ -2242,7 +2448,7 @@ do_uninstall() {
   rm -f /usr/x-nd-summary.txt /usr/x-nd-clash.yaml \
     || _un_fails+=("删除汇总/Clash 失败，文件可能残留")
   # xnode：有接管备份恢复原命令；脚本生成的删；无标记无备份是用户命令保留不动
-  if [[ -e /etc/xray-node/xnode-orig ]]; then
+  if [[ -e /etc/xray-node/xnode-orig || -L /etc/xray-node/xnode-orig ]]; then
     if restore_xnode_orig; then
       log "已恢复安装前原有命令 $XNODE_BIN"
     else
@@ -2250,7 +2456,7 @@ do_uninstall() {
     fi
   elif xnode_is_ours "$XNODE_BIN"; then
     rm -f "$XNODE_BIN" || _un_fails+=("删除脚本 xnode 失败，文件可能残留")
-  elif [[ -e "$XNODE_BIN" ]]; then
+  elif [[ -e "$XNODE_BIN" || -L "$XNODE_BIN" ]]; then
     warn "命令 $XNODE_BIN 无 x-nd 标记且无接管备份，视为用户命令保留不动"
   fi
   if (( ${#_un_fails[@]} > 0 )); then
@@ -2689,20 +2895,6 @@ ROLLBACK_DIR="$TMPDIR_WORK/rollback"
 mkdir -p "$ROLLBACK_DIR"
 : >"$ROLLBACK_DIR/manifest"
 _rb_idx=0
-_rb_add() { # $1=路径（文件/目录/symlink）；manifest: 存在|权限|序号|类型l/d/f/o|路径
-  _rb_idx=$((_rb_idx+1))
-  if [[ -e "$1" || -L "$1" ]]; then
-    cp -a "$1" "$ROLLBACK_DIR/$_rb_idx" || return 1
-    local _type=o _mode=""
-    if [[ -L "$1" ]]; then _type=l
-    elif [[ -d "$1" ]]; then _type=d; _mode="$(stat -c %a "$1" 2>/dev/null || echo 755)"
-    elif [[ -f "$1" ]]; then _type=f; _mode="$(stat -c %a "$1" 2>/dev/null || echo 644)"
-    else _mode="$(stat -c %a "$1" 2>/dev/null || echo 644)"; fi
-    echo "1|$_mode|$_rb_idx|$_type|$1" >>"$ROLLBACK_DIR/manifest"
-  else
-    echo "0||$_rb_idx|-|$1" >>"$ROLLBACK_DIR/manifest"
-  fi
-}
 for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" \
           "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json" \
           "$CONFIG_DIR/ufw-rules.txt" "$CONFIG_DIR/ufw-ports-pending.txt" \
@@ -2717,6 +2909,9 @@ for _f in "$CONFIG_DIR/config.json" "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" 
           /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-xnd; do
   _rb_add "$_f"
 done
+# 配置/证书目录本身的属主属组权限入快照（订阅权限设置会改 750+xnd-sub 组，失败须恢复）
+_rb_add_dir_meta "$CERT_DIR"
+_rb_add_dir_meta "$CONFIG_DIR"
 # acme.sh 整目录快照（账户/全局状态/证书全含）；备份失败停安装，不只记清单
 _rb_add "/root/.acme.sh" || die "acme.sh 状态快照备份失败，已停止安装（不继续以免失败无法回滚）"
 : >"$ROLLBACK_DIR/services"
@@ -3030,9 +3225,10 @@ if [[ "$NEED_CERT" == 1 && -f "$CERT_DIR/key.pem" ]]; then
 fi
 
 # ---------- BBR ----------
-if [[ "${BBR_MODE:-on}" == off && -f "$BBR_CONF" ]]; then
+if [[ "${BBR_MODE:-on}" == off && ( -f "$BBR_CONF" || -f "$BBR_PREV" || -f "$BBR_ORIG" ) ]]; then
+  # 按备份记录判断不只看 conf：conf 被外部删除但 bbr-prev 仍在时，运行参数仍须恢复
   if restore_bbr_prev; then
-    log "BBR_MODE=off：已移除之前脚本留下的 BBR 配置并恢复原参数"
+    log "BBR_MODE=off：已按备份记录恢复 BBR 原参数（脚本配置已移除或本不存在）"
   else
     warn "BBR_MODE=off 恢复未完全成功，见上方清单（备份已保留，BBR 配置可能仍在生效）"
   fi
@@ -3405,48 +3601,7 @@ v2rayN 订阅:
 $LINKS_BLOCK
 EOF
 chmod 600 "$SUMMARY"
-backup_xnode_orig
-cat >"$XNODE_BIN" <<'XNODE_EOF'
-#!/usr/bin/env bash
-# x-nd managed
-# x-nd 运维快捷命令
-set -uo pipefail
-SUMMARY="/usr/x-nd-summary.txt"
-case "${1:-info}" in
-  info)
-    [[ -f "$SUMMARY" ]] || { echo "未找到节点汇总文件"; exit 1; }
-    cat "$SUMMARY"
-    if command -v qrencode >/dev/null; then
-      grep -E '^(v2rayN 短链|Clash 短链):' "$SUMMARY" | while read -r line; do
-        echo "----------------------------------------"
-        echo "二维码: $line"
-        qrencode -t ANSIUTF8 "${line#*: }"
-      done
-    fi
-    ;;
-  restart)
-    systemctl restart xray-node
-    systemctl is-active --quiet xray-node-sub && systemctl restart xray-node-sub || true
-    echo "节点服务已重启"
-    ;;
-  status) systemctl status xray-node xray-node-sub xray-node-hop --no-pager || true ;;
-  log)
-    if [[ "${2:-}" == "-f" ]]; then
-      journalctl -u xray-node -f -n 50
-    else
-      journalctl -u xray-node -n "${2:-50}" --no-pager
-    fi
-    ;;
-  *)
-    echo "用法: xnode [info|restart|status|log [行数|-f]]"
-    echo "  info     查看节点配置、订阅链接及二维码（默认）"
-    echo "  restart  重启节点与订阅服务"
-    echo "  status   查看运行状态"
-    echo "  log      查看内核日志（-f 实时跟踪）"
-    ;;
-esac
-XNODE_EOF
-chmod 755 "$XNODE_BIN"
+install_xnode
 
 ui_title "完成：订阅"
 cat <<EOF
