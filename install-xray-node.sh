@@ -54,7 +54,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.9.24"
+SCRIPT_VERSION="0.9.25"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -161,6 +161,12 @@ ensure_sub_user() { # 订阅服务专用低权限系统用户（用户资产：�
     || die "创建订阅服务用户 $SUB_USER 失败"
 }
 apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary/config 仍 600 root
+  if [[ "${SUB_MODE:-on}" == off ]]; then
+    # 关短链：不建用户、不给 xnd-sub 私钥读权限，key 收回 600 root
+    [[ -f "$CERT_DIR/key.pem" ]] && chmod 600 "$CERT_DIR/key.pem"
+    [[ -f "$CERT_DIR/fullchain.pem" ]] && chmod 644 "$CERT_DIR/fullchain.pem"
+    return 0
+  fi
   ensure_sub_user
   chgrp "$SUB_USER" "$CONFIG_DIR" "$CERT_DIR" 2>/dev/null || true
   chmod 750 "$CONFIG_DIR" "$CERT_DIR" 2>/dev/null || true
@@ -174,9 +180,9 @@ apply_sub_perms() { # 订阅文件/证书组权限：xnd-sub 组可读，summary
 
 # 证书续期回调：兼容 SUB_MODE=off——只重启实际存在且运行中的脚本订阅服务，
 # 用户同名服务（无 x-nd 标记）/已停服务不碰（下次启动自然加载新证书）；
-# 权限恢复同理：xnd-sub 组不存在（关短链且未建用户）时 key 收回 600 root，不硬 chgrp 失败。
+# 权限恢复同理：无脚本订阅 unit（SUB_MODE=off）时不给 xnd-sub 私钥读权限，key 收回 600 root。
 build_reload_cmd() {
-  printf '%s' "if id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
+  printf '%s' "if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && id $SUB_USER >/dev/null 2>&1; then chgrp $SUB_USER $CERT_DIR/key.pem && chmod 640 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; else chmod 600 $CERT_DIR/key.pem || { echo '[x] 证书续期后权限恢复失败，请手动检查 $CERT_DIR/key.pem' >&2; exit 1; }; fi; systemctl restart xray-node || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node' >&2; exit 1; }; if [ -f $UNIT_DIR/xray-node-sub.service ] && grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && systemctl is-active --quiet xray-node-sub; then systemctl restart xray-node-sub || { echo '[x] 证书续期后服务重启失败，请手动检查 xray-node-sub' >&2; exit 1; }; fi"
 }
 xnode_is_ours() { # $1=路径；脚本生成的 xnode 带标记（旧版以运维快捷命令注释识别，升级不误备份自有文件）
   [[ -f "$1" ]] && grep -qE '^# x-nd managed|^# x-nd 运维快捷命令' "$1"
@@ -202,6 +208,11 @@ restore_xnode_orig() { # 卸载恢复原 xnode；成功0失败1（备份保留�
 # 只摘脚本新增的 acme --cron 行（超出原表同行数量的部分），保留安装期间外部新增行；
 # 原表有而当前缺失的行补回（脚本/外部删改不整表覆盖）。计数感知，重复行不误删。
 merge_crontab() {
+  # 空原表边界：awk NR==FNR 在首文件为空时把第二文件全误判为首文件，单独处理
+  if [[ ! -s "$1" ]]; then
+    grep -vE 'acme\.sh.*--cron|--cron.*acme\.sh' "$2" 2>/dev/null || true
+    return 0
+  fi
   awk '
     NR==FNR { orig[$0]++; orig_avail[$0]++; origlines[++n]=$0; next }
     { cur[$0]++; curlines[++m]=$0 }
@@ -892,16 +903,18 @@ hop_chain_owned() { # $1=iptables命令 $2=链名 [$3=预期REDIRECT端口，空
 }
 backup_unit_orig() { # $1=unit文件名；覆盖前持久备份非脚本所有的同名 unit 及原 enabled/active 状态，卸载时恢复
   local _unit="$UNIT_DIR/$1" _orig="$CONFIG_DIR/unit-orig/$1" _svc="${1%.service}"
-  [[ -f "$_unit" ]] || return 0
+  [[ -e "$_unit" || -L "$_unit" ]] || return 0
   # 所有权只认脚本标记，不用 Description/ExecStart 宽泛匹配（会把用户 unit 错认成脚本的）
-  grep -q '^# x-nd managed' "$_unit" && return 0
+  # masked unit 是指向 /dev/null 的符号链接：-f 为假、grep 读到空，不能漏备份，
+  # 更不能 cat > 写穿到 /dev/null（写入前调用方先 rm -f 链接本身）
+  [[ ! -L "$_unit" ]] && grep -q '^# x-nd managed' "$_unit" && return 0
   mkdir -p "$CONFIG_DIR/unit-orig" || die "同名 unit $1 备份目录创建失败，已停止（不覆盖用户 unit）"
-  if [[ -f "$_orig" && -f "$_orig.state" ]]; then return 0; fi
+  if [[ ( -e "$_orig" || -L "$_orig" ) && -f "$_orig.state" ]]; then return 0; fi
   # 先写状态临时文件再备份 unit，避免 unit 已备份但状态缺失的半成品
   printf '%s %s\n' "$(systemctl is-enabled "$_svc" 2>/dev/null || echo not-found)" \
     "$(systemctl is-active "$_svc" 2>/dev/null || echo inactive)" >"$_orig.state.tmp" \
     || die "同名 unit $1 原状态记录失败，已停止（不覆盖用户 unit）"
-  if [[ ! -f "$_orig" ]]; then
+  if [[ ! -e "$_orig" && ! -L "$_orig" ]]; then
     cp -a "$_unit" "$_orig" || { rm -f "$_orig.state.tmp"; die "同名 unit $1 备份失败，已停止（不覆盖用户 unit）"; }
   else
     warn "同名 unit $1 已有备份但缺原状态记录，按当前状态补记（可能与接管前不完全一致）"
@@ -911,9 +924,18 @@ backup_unit_orig() { # $1=unit文件名；覆盖前持久备份非脚本所有�
 }
 restore_unit_orig() { # $1=unit文件名；恢复原 unit 文件与原 enabled/active 状态，成功0失败1
   local _unit="$UNIT_DIR/$1" _orig="$CONFIG_DIR/unit-orig/$1" _svc="${1%.service}" _en="" _ac="" _rc=0
-  [[ -f "$_orig" ]] || return 1
-  cp -a "$_orig" "$_unit.tmp-xnd" && cmp -s "$_orig" "$_unit.tmp-xnd" && mv "$_unit.tmp-xnd" "$_unit" \
-    || { rm -f "$_unit.tmp-xnd"; return 1; }
+  [[ -e "$_orig" || -L "$_orig" ]] || return 1
+  if [[ -L "$_orig" ]]; then
+    # masked 等符号链接 unit：按链接本身恢复（原子替换），绝不 cp 写穿目标（如 /dev/null）
+    local _target; _target="$(readlink "$_orig")" || return 1
+    [[ -n "$_target" ]] || return 1
+    rm -f "$_unit.tmp-xnd"
+    ln -s "$_target" "$_unit.tmp-xnd" && mv -T "$_unit.tmp-xnd" "$_unit" \
+      || { rm -f "$_unit.tmp-xnd"; return 1; }
+  else
+    cp -a "$_orig" "$_unit.tmp-xnd" && cmp -s "$_orig" "$_unit.tmp-xnd" && mv "$_unit.tmp-xnd" "$_unit" \
+      || { rm -f "$_unit.tmp-xnd"; return 1; }
+  fi
   systemctl daemon-reload >/dev/null 2>&1 || _rc=1
   if [[ -f "$_orig.state" ]]; then
     read -r _en _ac <"$_orig.state" || true
@@ -1371,6 +1393,7 @@ fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
   _sc_fail=0 _sc_pid="" _sc_tmp=""
+  _sc_total_deadline=$((SECONDS + ${SCEN_TOTAL_TIMEOUT:-90}))
   _sc_cleanup() { # 统一清理：无论正常/失败/中断都杀后台订阅进程并删临时目录
     [[ -n "${_sc_pid:-}" ]] && { kill "$_sc_pid" 2>/dev/null || true; wait "$_sc_pid" 2>/dev/null || true; _sc_pid=""; }
     [[ -n "${_sc_tmp:-}" && -d "$_sc_tmp" ]] && rm -rf "$_sc_tmp"
@@ -1381,8 +1404,10 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   trap '_sc_cleanup; exit 143' TERM
   _sc_run() { # $1=说明 $2=期望子串 $3...=env；查退出码/超时/错误输出/期望子串
     local _desc="$1" _expect="$2"; shift 2
-    local _out _sc_rc=0
-    _out="$(timeout 12s env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
+    local _out _sc_rc=0 _remain=$(( _sc_total_deadline - SECONDS ))
+    if (( _remain <= 0 )); then warn "场景失败：$_desc（场景测试总超时 ${SCEN_TOTAL_TIMEOUT:-90}s）"; _sc_fail=1; return; fi
+    (( _remain > 12 )) && _remain=12
+    _out="$(timeout "${_remain}s" env "$@" ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || _sc_rc=$?
     _out="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$_out")"
     if [[ "$_sc_rc" == 124 ]]; then
       warn "场景失败：$_desc（dry-run 超时 12s）"; _sc_fail=1
@@ -1413,6 +1438,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     SUB_FILE="$_sc_tmp/sub.txt" CLASH_SERVE_FILE="$_sc_tmp/clash.yaml" SUB_CERT="" SUB_KEY="" \
     python3 "$_sc_tmp/sub-server.py" & _sc_pid=$!
   sleep 1
+  kill -0 "$_sc_pid" 2>/dev/null || { warn "场景失败：订阅测试进程启动后已退出"; _sc_fail=1; }
   _code() { local _c; _c="$(curl -s --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$_sc_port$1" 2>/dev/null || true)"; echo "${_c:-000}"; }
   # 等订阅服务真正监听（慢环境 sleep 1 不够会误报 200/404 失败）
   for _i in $(seq 1 50); do [[ "$(_code /sctestpath)" != 000 ]] && break; sleep 0.2; done
@@ -1424,7 +1450,14 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     _last="$(_code /sctestpath)"
   done
   [[ "$_last" == 429 ]] && log "场景通过：订阅限速 429" || { warn "场景失败：订阅限速（末次 $_last）"; _sc_fail=1; }
+  _sc_saved_pid="$_sc_pid"
   _sc_cleanup
+  # 残留进程检查：清理后测试进程仍存活判失败（防残留占端口/假阳性）
+  if [[ -n "${_sc_saved_pid:-}" ]] && kill -0 "$_sc_saved_pid" 2>/dev/null; then
+    warn "场景失败：订阅测试进程 $_sc_saved_pid 清理后仍存活（残留）"; _sc_fail=1
+    kill -9 "$_sc_saved_pid" 2>/dev/null || true
+  fi
+  (( SECONDS <= _sc_total_deadline )) || { warn "场景失败：场景测试总超时 ${SCEN_TOTAL_TIMEOUT:-90}s"; _sc_fail=1; }
   echo "需真机验证：首次/重复安装、卸载后重装、证书续期失败回退、降权用户读证书（dry-run 与本地实测不改系统）"
   [[ "$_sc_fail" == 0 ]] || die "场景测试有失败项"
   log "场景测试全部通过"
@@ -1756,13 +1789,48 @@ MOCK_EOF
     || die "self-test 失败：crontab 合并覆盖了安装期间外部新增行"
   grep -q '/usr/bin/backup' "$_ctest/merged" \
     || die "self-test 失败：crontab 合并未补回原表行"
+  # 空 crontab 边界：原表空时只摘 acme 行保留外部行；当前空时补回原行；双空输出空
+  : >"$_ctest/empty"
+  printf '%s\n' '30 4 * * * /opt/external-job' '0 0 * * * "/root/.acme.sh"/acme.sh --cron --home "/root/.acme.sh"' >"$_ctest/cur2"
+  merge_crontab "$_ctest/empty" "$_ctest/cur2" >"$_ctest/merged2"
+  grep -q 'external-job' "$_ctest/merged2" && ! grep -q -- '--cron' "$_ctest/merged2" \
+    || die "self-test 失败：空原表 crontab 合并错误"
+  merge_crontab "$_ctest/orig" "$_ctest/empty" >"$_ctest/merged3"
+  grep -q '/usr/bin/backup' "$_ctest/merged3" || die "self-test 失败：空当前表 crontab 合并未补回原行"
+  [[ -z "$(merge_crontab "$_ctest/empty" "$_ctest/empty")" ]] \
+    || die "self-test 失败：双空 crontab 合并应为空"
   rm -rf "$_ctest"
+  # masked unit 备份/恢复：符号链接不写穿 /dev/null，恢复为链接本身
+  _mtest="$(mktemp -d)"; mkdir -p "$_mtest/bin" "$_mtest/etc" "$_mtest/units"
+  printf '#!/bin/sh\ncase "$1" in is-enabled) echo masked;; is-active) echo inactive;; *) exit 0;; esac\n' >"$_mtest/bin/systemctl"
+  chmod +x "$_mtest/bin/systemctl"
+  ln -s /dev/null "$_mtest/units/xray-node.service"
+  ( PATH="$_mtest/bin:$PATH" CONFIG_DIR="$_mtest/etc" UNIT_DIR="$_mtest/units" backup_unit_orig xray-node.service ) \
+    || die "self-test 失败：masked unit 备份失败"
+  [[ -L "$_mtest/etc/unit-orig/xray-node.service" ]] \
+    || die "self-test 失败：masked unit 未按符号链接备份"
+  rm -f "$_mtest/units/xray-node.service"; echo script-unit >"$_mtest/units/xray-node.service"
+  ( PATH="$_mtest/bin:$PATH" CONFIG_DIR="$_mtest/etc" UNIT_DIR="$_mtest/units" restore_unit_orig xray-node.service ) \
+    || die "self-test 失败：masked unit 恢复失败"
+  [[ -L "$_mtest/units/xray-node.service" && "$(readlink "$_mtest/units/xray-node.service")" == /dev/null ]] \
+    || die "self-test 失败：masked unit 未恢复为 /dev/null 链接"
+  rm -rf "$_mtest"
+  # SUB_MODE=off 不给 xnd-sub 私钥读权限
+  _ptest="$(mktemp -d)"; mkdir -p "$_ptest/etc" "$_ptest/cert"
+  echo key >"$_ptest/cert/key.pem"; chmod 640 "$_ptest/cert/key.pem"
+  echo cert >"$_ptest/cert/fullchain.pem"
+  ( SUB_MODE=off CONFIG_DIR="$_ptest/etc" CERT_DIR="$_ptest/cert" apply_sub_perms )
+  [[ "$(stat -c %a "$_ptest/cert/key.pem")" == 600 ]] \
+    || die "self-test 失败：SUB_MODE=off 私钥未收回 600"
+  rm -rf "$_ptest"
   # 续期回调：SUB_MODE=off 兼容（只重启运行中的脚本订阅服务，权限按组存在与否）
   _rcmd="$(build_reload_cmd)"
   grep -q 'is-active --quiet xray-node-sub' <<<"$_rcmd" \
     || die "self-test 失败：续期回调未按订阅服务实际状态重启"
   grep -q 'restart xray-node xray-node-sub' <<<"$_rcmd" \
     && die "self-test 失败：续期回调仍无条件重启订阅服务"
+  grep -q "grep -q '^# x-nd managed' $UNIT_DIR/xray-node-sub.service && id $SUB_USER" <<<"$_rcmd" \
+    || die "self-test 失败：续期回调未按订阅 unit 存在才授予私钥组读"
   log "self-test 回滚行为测试通过（普通模式函数定义 + die 故障注入真恢复 + 失败保留快照/BBR备份/unit状态）"
   # 静态断言：先剔除断言行本身再 grep，防字符串只出现在断言里假阳性
   _self_src="$(mktemp)"; grep -v 'self-test 失败' "$0" >"$_self_src"
@@ -1871,6 +1939,12 @@ MOCK_EOF
   grep -q 'build_reload_cmd' "$_self_src" || die "self-test 失败：续期回调未兼容 SUB_MODE=off"
   grep -q 'backup_xnode_orig' "$_self_src" && grep -q 'xnode-orig' "$_self_src" || die "self-test 失败：原 xnode 未持久备份"
   grep -q 'merge_crontab' "$_self_src" || die "self-test 失败：crontab 回滚未合并恢复"
+  grep -q 'SUB_INSECURE' "$_self_src" || die "self-test 失败：自签订阅未走 HTTPS insecure"
+  grep -q '拒绝以 HTTP 明文传输订阅凭据' "$_self_src" || die "self-test 失败：订阅可能 HTTP 明文"
+  grep -q '_existing_count' "$_self_src" || die "self-test 失败：多条 A 记录未处理"
+  grep -q '未查到 AAAA' "$_self_src" || die "self-test 失败：下行域名缺 AAAA 检查"
+  grep -q 'SCEN_TOTAL_TIMEOUT' "$_self_src" || die "self-test 失败：场景测试缺总超时"
+  grep -q '清理后仍存活' "$_self_src" || die "self-test 失败：场景测试缺残留进程检查"
   grep -q '无独立签名认证' "$_self_src" || die "self-test 失败：供应链校验边界未明示"
   _fn_line="$(grep -n '^on_install_error()' "$_self_src" | cut -d: -f1)"
   _warp_line="$(grep -n 'SELF_TEST_WARP" == 1' "$_self_src" | head -1 | cut -d: -f1)"
@@ -2011,7 +2085,7 @@ do_uninstall() {
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
   local svc ipt _un_fails=()
   for svc in xray-node xray-node-sub xray-node-hop; do
-    if [[ -f "/etc/xray-node/unit-orig/$svc.service" ]]; then
+    if [[ -e "/etc/xray-node/unit-orig/$svc.service" || -L "/etc/xray-node/unit-orig/$svc.service" ]]; then
       # 接管过用户 unit：停脚本服务后恢复原文件+原 enabled/active 状态
       systemctl disable --now "$svc" >/dev/null 2>&1 || true
       if restore_unit_orig "$svc.service"; then
@@ -2346,6 +2420,19 @@ if [[ "${XHTTP_SPLIT:-off}" == on ]]; then
   [[ -n "${XHTTP_DOWNLOAD_HOST:-}" ]] || die "上下行分离需要 XHTTP_DOWNLOAD_HOST（本机 IPv6 或 AAAA 域名）"
   valid_ip "$XHTTP_DOWNLOAD_HOST" || valid_domain "$XHTTP_DOWNLOAD_HOST" \
     || die "下行入口不合法（需有效 IPv6/IPv4 地址或域名）: $XHTTP_DOWNLOAD_HOST"
+  if valid_domain "$XHTTP_DOWNLOAD_HOST"; then
+    # 分离下行靠 AAAA 到达本机 IPv6：无 AAAA 客户端下行连不上，提前 warn
+    if command -v python3 >/dev/null; then
+      timeout 5 python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1],None,socket.AF_INET6)' \
+        "$XHTTP_DOWNLOAD_HOST" >/dev/null 2>&1 \
+        || warn "下行域名 $XHTTP_DOWNLOAD_HOST 未查到 AAAA 记录（或 DNS 查询失败），上下行分离下行可能连不上，确认已添加 AAAA 指向本机 IPv6"
+    elif command -v getent >/dev/null; then
+      getent ahostsv6 "$XHTTP_DOWNLOAD_HOST" >/dev/null 2>&1 \
+        || warn "下行域名 $XHTTP_DOWNLOAD_HOST 未查到 AAAA 记录，上下行分离下行可能连不上"
+    fi
+  elif [[ "$XHTTP_DOWNLOAD_HOST" != *:* ]]; then
+    warn "下行入口 $XHTTP_DOWNLOAD_HOST 是 IPv4，上下行分离下行应为本机 IPv6 地址或 AAAA 域名"
+  fi
 fi
 if [[ "$HY2_HOPPING" == on ]]; then
   HY2_HOP_RANGE="${HY2_HOP_RANGE:-28000-29000}"
@@ -2391,7 +2478,7 @@ cat <<EOF
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
   ${C_BOLD}证书${C_RESET}    $([[ "$NEED_CERT" == 0 ]] && echo "不需要（单 XHTTP+REALITY 且不开短链）" || ([[ "$IP_MODE" == 1 ]] && echo "LE IP 证书（80 验证，失败回退自签）" || ([[ -n "${CF_API_TOKEN:-}" ]] && echo "acme.sh DNS 验证 + 自动建灰云 A 记录" || echo "acme.sh 80 端口验证（域名需先指向本机）")))
-  ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链服务 TCP $SUB_PORT，路径 /$SUB_PATH 与 /$CLASH_SUB_PATH（有真证书走 HTTPS）" || echo "不开启短链，只打印链接 + Clash 配置文件")
+  ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链服务 TCP $SUB_PORT，路径 /$SUB_PATH 与 /$CLASH_SUB_PATH（HTTPS，自签需跳过验证）" || echo "不开启短链，只打印链接 + Clash 配置文件")
 EOF
 ui_line
 if [[ "$DRY_RUN" == 1 ]]; then
@@ -2628,6 +2715,10 @@ if [[ "$IP_MODE" == 0 && -n "${CF_API_TOKEN:-}" ]]; then
   if ! jq -e '.success == true' >/dev/null 2>&1 <<<"$_existing_resp"; then
     die "查 A 记录失败，已停止 DNS 修改（不盲目创建防重复）：$(jq -r '.errors[0].message // "响应非 JSON/网络错误"' <<<"$_existing_resp" 2>/dev/null || echo 响应非JSON)（检查 token 的 DNS 编辑权限后重跑）"
   fi
+  _existing_count="$(jq -r '.result | length' <<<"$_existing_resp" 2>/dev/null || echo 0)"
+  if [[ "$_existing_count" =~ ^[0-9]+$ ]] && (( _existing_count > 1 )); then
+    die "Cloudflare 上 $NODE_HOST 有 $_existing_count 条 A 记录，不盲改其中一条，已停止 DNS 修改，请先在面板只保留一条后重跑：$(jq -r '.result[] | "\(.id) \(.content) proxied=\(.proxied)"' <<<"$_existing_resp" | tr '\n' ';')"
+  fi
   _existing_id="$(jq -r '.result[0].id // empty' <<<"$_existing_resp" 2>/dev/null || true)"
   # 改前保存 A 记录原内容到回滚快照，失败时恢复原记录/删除新建；保存失败停（无快照不改 DNS）
   jq -n --arg zone "$CF_ZONE_ID" --argjson resp "$_existing_resp" \
@@ -2775,7 +2866,7 @@ elif [[ "$IP_MODE" == 1 ]]; then
   if [[ "$_ip_cert_ok" == 1 ]]; then
     log "IP 证书申请成功，acme.sh 自动续期（续期需 80 端口可达）"
   else
-    warn "IP 证书申请失败（看上方 acme 报错，常见是云安全组没放行 TCP 80），回退自签证书，Hy2 链接带 insecure=1"
+    warn "IP 证书申请失败（看上方 acme 报错，常见是云安全组没放行 TCP 80），回退自签证书，Hy2 链接带 insecure=1，订阅走自签 HTTPS 需跳过验证"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
       -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/fullchain.pem" \
       -subj "/CN=$PUBLIC_IP" -addext "subjectAltName=IP:$PUBLIC_IP" >/dev/null 2>&1 \
@@ -2947,6 +3038,7 @@ log "Xray 配置校验通过"
 install -m 600 "$TMPDIR_WORK/config.json" "$CONFIG_DIR/config.json"
 
 backup_unit_orig xray-node.service
+rm -f /etc/systemd/system/xray-node.service # masked 符号链接先删链接本身，防 cat 写穿 /dev/null
 cat >/etc/systemd/system/xray-node.service <<EOF
 # x-nd managed
 [Unit]
@@ -3023,6 +3115,7 @@ fi
 build_hop_sh "$HY2_HOPPING" "${HY2_HOP_RANGE:-}" "$HY2_PORT" >"$INSTALL_DIR/hop.sh"
 chmod 755 "$INSTALL_DIR/hop.sh"
 backup_unit_orig xray-node-hop.service
+rm -f /etc/systemd/system/xray-node-hop.service
 build_hop_unit "$INSTALL_DIR" >/etc/systemd/system/xray-node-hop.service
 systemctl daemon-reload
 HOP_SUMMARY=""
@@ -3077,17 +3170,18 @@ if [[ "$SUB_MODE" == on ]]; then
   apply_sub_perms
   build_sub_server_py >"$INSTALL_DIR/sub-server.py"
   chmod 755 "$INSTALL_DIR/sub-server.py"
-  # 有真证书才走 HTTPS（自签证书客户端会拒，退回 HTTP）
-  SUB_SCHEME="http"; _sub_cert=""; _sub_key=""
-  if [[ "${CERT_OK:-0}" == 1 && "${HY2_INSECURE:-0}" == 0 \
-        && -f "$CERT_DIR/fullchain.pem" && -f "$CERT_DIR/key.pem" ]]; then
-    if cert_covers_host "$CERT_DIR/fullchain.pem" "$NODE_HOST"; then
-      SUB_SCHEME="https"
-      _sub_cert="$CERT_DIR/fullchain.pem"
-      _sub_key="$CERT_DIR/key.pem"
-    else
-      warn "证书 SAN 不覆盖订阅域名 $NODE_HOST，订阅短链回退 HTTP（HTTPS 会被客户端拒绝），请确认证书域名一致后重跑"
-    fi
+  # 订阅含节点凭据，绝不 HTTP 明文传输：真证书走 HTTPS；IP 证书失败回退自签也走
+  # 自签 HTTPS（客户端需跳过证书验证/insecure，明示），SAN 不覆盖同样 HTTPS+insecure 提示
+  SUB_SCHEME="https"; _sub_cert=""; _sub_key=""; SUB_INSECURE=0
+  [[ -f "$CERT_DIR/fullchain.pem" && -f "$CERT_DIR/key.pem" ]] \
+    || die "订阅证书缺失，拒绝以 HTTP 明文传输订阅凭据（修复证书后重跑，或 SUB_MODE=off 关短链）"
+  _sub_cert="$CERT_DIR/fullchain.pem"; _sub_key="$CERT_DIR/key.pem"
+  if [[ "${HY2_INSECURE:-0}" == 1 ]]; then
+    SUB_INSECURE=1
+    warn "订阅短链使用自签证书 HTTPS：客户端拉订阅需跳过证书验证（insecure/允许不安全连接），凭据不走 HTTP 明文"
+  elif ! cert_covers_host "$CERT_DIR/fullchain.pem" "$NODE_HOST"; then
+    SUB_INSECURE=1
+    warn "证书 SAN 不覆盖订阅域名 $NODE_HOST，订阅短链仍走 HTTPS（客户端需跳过证书验证），请确认证书域名一致后重跑"
   fi
   umask 077
   cat >"$CONFIG_DIR/sub.env" <<EOF
@@ -3101,6 +3195,7 @@ SUB_KEY=$_sub_key
 EOF
   apply_sub_perms
   backup_unit_orig xray-node-sub.service
+  rm -f /etc/systemd/system/xray-node-sub.service
   cat >/etc/systemd/system/xray-node-sub.service <<EOF
 # x-nd managed
 [Unit]
@@ -3143,13 +3238,14 @@ EOF
   SUB_CLASH_URL="$SUB_SCHEME://$NODE_HOST_URL:$SUB_PORT/$CLASH_SUB_PATH"
   SUB_SUMMARY="v2rayN 短链: $SUB_V2RAYN_URL
 Clash 短链:  $SUB_CLASH_URL
+$([[ "${SUB_INSECURE:-0}" == 1 ]] && echo "订阅证书:   自签/不覆盖域名，客户端需跳过证书验证（insecure），非 HTTP 明文" || true)
 "
   log "订阅短链已开启并自测通过（$SUB_SCHEME，TCP $SUB_PORT）"
 else
   # 关订阅也要保护同名 unit：非脚本所有的用户服务不停止/禁用/删除，先接管备份再保留不动
-  if [[ -f /etc/systemd/system/xray-node-sub.service ]] \
-     && ! grep -q '^# x-nd managed' /etc/systemd/system/xray-node-sub.service \
-     && [[ ! -f "$CONFIG_DIR/unit-orig/xray-node-sub.service" ]]; then
+  if [[ -e /etc/systemd/system/xray-node-sub.service || -L /etc/systemd/system/xray-node-sub.service ]] \
+     && { [[ -L /etc/systemd/system/xray-node-sub.service ]] || ! grep -q '^# x-nd managed' /etc/systemd/system/xray-node-sub.service; } \
+     && [[ ! -e "$CONFIG_DIR/unit-orig/xray-node-sub.service" && ! -L "$CONFIG_DIR/unit-orig/xray-node-sub.service" ]]; then
     backup_unit_orig xray-node-sub.service
     warn "SUB_MODE=off 且同名 unit xray-node-sub.service 非 x-nd 所有，已备份并保留不动（不停止/禁用用户服务）"
   else
